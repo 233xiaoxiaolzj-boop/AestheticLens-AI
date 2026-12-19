@@ -88,11 +88,21 @@ def test_e2e_metal_lut_texture_delivery(client: TestClient):
     [E2E 链路 3] 验证端侧 Metal 渲染器所需的真实 512x512 3D LUT PNG 贴图资源能够正常下发
     """
     lut_files = [
+        "lut_identity.png",
+        "lut_fuji_nc.png",
+        "lut_fuji_cc.png",
+        "lut_ccd_cool.png",
+        "lut_ricoh_gr.png",
+        "lut_blue_hour.png",
+        "lut_maillard.png",
+        "lut_hk_neon.png",
+        "lut_japanese_air.png",
+        "lut_cream_peach.png",
+        "lut_forest_olive.png",
         "lut_film_warm_01.png",
         "lut_clean_bright_02.png",
         "lut_cyber_teal_orange_03.png",
         "lut_mono_contrast_04.png",
-        "lut_identity.png"
     ]
     for lut_name in lut_files:
         resp = client.get(f"/static/luts/{lut_name}")

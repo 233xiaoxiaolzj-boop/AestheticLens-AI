@@ -34,6 +34,15 @@ class VLMService:
     def __init__(self):
         self.skill_engine = PhotographySkillEngine()
         self.api_key = settings.DASHSCOPE_API_KEY
+        self._http_client = None
+
+    def _get_client(self):
+        import httpx
+        if self._http_client is None:
+            self._http_client = httpx.Client(
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20)
+            )
+        return self._http_client
 
     def _load_mock_composition(self) -> Dict[str, Any]:
         """加载取景构图离线黄金数据桩"""
@@ -127,8 +136,6 @@ class VLMService:
             return AnalyzeCompositionData(**self._load_mock_composition())
 
         try:
-            import httpx
-
             sensor_att = req.device_info.sensor_attitude if req.device_info else None
             system_prompt, user_prompt = self.skill_engine.build_composition_prompt(
                 sensor_attitude=sensor_att
@@ -155,8 +162,8 @@ class VLMService:
                 "max_tokens": 1024
             }
 
-            # 严格按照规范设置超时为 2.0s 熔断保护
-            resp = httpx.post(url, json=payload, headers=headers, timeout=2.0)
+            # 放宽跨国访问大模型超时至 10.0s，并复用持久连接池避免重复 TLS 握手
+            resp = self._get_client().post(url, json=payload, headers=headers, timeout=10.0)
             if resp.status_code == 200:
                 raw_text = resp.json()["choices"][0]["message"]["content"]
                 valid, result_envelope, err = self.skill_engine.validate_and_repair_composition(raw_text)
@@ -175,8 +182,6 @@ class VLMService:
             return AnalyzeAndGradeData(**self._load_mock_retouch())
 
         try:
-            import httpx
-
             system_prompt, user_prompt = self.skill_engine.build_retouch_prompt()
             url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
             headers = {
@@ -199,7 +204,7 @@ class VLMService:
                 "max_tokens": 1024
             }
 
-            resp = httpx.post(url, json=payload, headers=headers, timeout=3.5)
+            resp = self._get_client().post(url, json=payload, headers=headers, timeout=12.0)
             if resp.status_code == 200:
                 raw_text = resp.json()["choices"][0]["message"]["content"]
                 valid, result_envelope, err = self.skill_engine.validate_and_repair_retouch(raw_text)
@@ -262,7 +267,6 @@ class VLMService:
             return VideoRetouchData(**self._load_mock_video_retouch())
 
         try:
-            import httpx
             user_content = [
                 {"type": "text", "text": f"请分析这段视频的 {len(req.keyframes)} 张代表性关键帧（时长 {req.video_meta.duration_sec} 秒，{req.video_meta.fps} FPS），评估全片色彩风格连贯性、动态范围与运镜表现，输出最契合的电影级调色配方与 3D LUT。"}
             ]
@@ -286,7 +290,7 @@ class VLMService:
                 "max_tokens": 1024
             }
 
-            resp = httpx.post(url, json=payload, headers=headers, timeout=4.5)
+            resp = self._get_client().post(url, json=payload, headers=headers, timeout=15.0)
             if resp.status_code == 200:
                 raw_text = resp.json()["choices"][0]["message"]["content"]
                 valid, result_envelope, err = self.skill_engine.validate_and_repair_retouch(raw_text)

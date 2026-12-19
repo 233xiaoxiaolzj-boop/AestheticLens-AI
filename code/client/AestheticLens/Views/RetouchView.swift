@@ -1,30 +1,50 @@
 import SwiftUI
+import Photos
 import CoreImage
-import CoreImage.CIFilterBuiltins
 
-/// 拍后智能美学诊断与专业调色工作台 (REQ-12)
+/// 拍后智能美学诊断与专业调色工作台 (v3.0：完整 10 维真实渲染 + 15 档热门 3D LUT + 防 OOM 降采样预览 + 随时取消 AI + 真相册保存校验)
 public struct RetouchView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var apiClient = APIClient.shared
+    @ObservedObject private var apiClient = APIClient.shared
     
-    public var inputImage: UIImage? = nil
-    public var capturedPhotoBase64: String = "dGVzdF9waG90b19iYXNlNjQ="
+    public let inputImage: UIImage?
+    public let initialPreset: FilterPreset
+    public let initialLutIntensity: Float
     
-    // 调色参数与诊断数据
+    @State private var activePreset: FilterPreset
+    @State private var lutIntensity: Float
     @State private var recipe: RecipeParameters = RecipeParameters()
-    @State private var critiqueText: String = "正在连线 AI 摄影美学大师诊断画面..."
-    @State private var styleNameZh: String = "正在分析风格..."
+    @State private var critiqueText: String = "点击右侧按钮可调用 AI 摄影大师自动调色，也可直接手调。"
+    @State private var styleNameZh: String
     @State private var isComparingOriginal: Bool = false
-    @State private var selectedTab: Int = 0 // 0: 光影, 1: 色彩, 2: 质感
-    @State private var isLoadingRecipe: Bool = true
-    @State private var gradedImage: UIImage? = nil
-    @State private var showSavedAlert: Bool = false
+    @State private var selectedTab: Int = 0
+    @State private var isLoadingRecipe: Bool = false
+    @State private var isSaving: Bool = false
     
-    private let ciContext = CIContext()
+    // 防 OOM 预览底座与渲染成品
+    @State private var previewBaseImage: UIImage? = nil
+    @State private var gradedPreviewImage: UIImage? = nil
+    @State private var renderGeneration: Int = 0
     
-    public init(inputImage: UIImage? = nil, capturedPhotoBase64: String = "dGVzdF9waG90b19iYXNlNjQ=") {
+    // 弹窗反馈
+    @State private var alertTitle: String = ""
+    @State private var alertMessage: String = ""
+    @State private var showAlert: Bool = false
+    @State private var shouldDismissAfterAlert: Bool = false
+    
+    private let renderQueue = DispatchQueue(label: "ai.aestheticlens.retouch.render", qos: .userInitiated)
+    
+    public init(
+        inputImage: UIImage? = nil,
+        initialPreset: FilterPreset = FilterCatalog.natural,
+        initialLutIntensity: Float = 0.88
+    ) {
         self.inputImage = inputImage
-        self.capturedPhotoBase64 = capturedPhotoBase64
+        self.initialPreset = initialPreset
+        self.initialLutIntensity = initialLutIntensity
+        self._activePreset = State(initialValue: initialPreset)
+        self._lutIntensity = State(initialValue: initialPreset.isOriginal ? 0.88 : initialLutIntensity)
+        self._styleNameZh = State(initialValue: initialPreset.nameZh)
     }
     
     public var body: some View {
@@ -32,113 +52,191 @@ public struct RetouchView: View {
             Color.black.ignoresSafeArea()
             
             VStack(spacing: 0) {
-                // 1. 顶部操作栏
                 topNavigationBar
-                
-                // 2. 图像预览区 (支持真实照片渲染与长按原图无缝对比)
                 imagePreviewSection
-                
-                // 3. AI 美学大师诊断点评卡片
+                lutSelectorRail
                 aiCritiqueCard
-                
-                // 4. 底部 10 专业滑块微调面板
                 slidersWorkspace
+            }
+            
+            if isSaving {
+                ZStack {
+                    Color.black.opacity(0.65).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: Color(red: 1.0, green: 0.85, blue: 0.38)))
+                            .scaleEffect(1.4)
+                        Text("正在以全分辨率无损渲染并保存...")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .padding(24)
+                    .background(Color(white: 0.14))
+                    .cornerRadius(16)
+                }
             }
         }
         .onAppear {
             if let img = inputImage {
-                self.gradedImage = img
+                let preview = LUTProcessor.shared.makePreviewImage(from: img, maxSide: 1440.0)
+                self.previewBaseImage = preview
+                self.gradedPreviewImage = preview
+                schedulePreviewRender()
             }
-            loadRecipeData()
+            // 进入页面自动异步请求 AI 诊断，且用户随时可点取消或直接手调
+            loadAIRecipe()
+        }
+        .onDisappear {
+            apiClient.cancelRetouchRequest()
         }
         .onChange(of: recipe) { _, _ in
-            applyColorGrading()
+            schedulePreviewRender()
         }
-        .alert(isPresented: $showSavedAlert) {
-            Alert(
-                title: Text("已保存到相册"),
-                message: Text("包含【\(styleNameZh)】AI 胶片美学配方的调色成片已成功保存至您的 iPhone 相册。"),
-                dismissButton: .default(Text("完成")) {
+        .onChange(of: activePreset) { _, newPreset in
+            styleNameZh = newPreset.nameZh
+            schedulePreviewRender()
+        }
+        .onChange(of: lutIntensity) { _, _ in
+            schedulePreviewRender()
+        }
+        .alert(alertTitle, isPresented: $showAlert) {
+            Button("好的") {
+                if shouldDismissAfterAlert {
                     dismiss()
                 }
-            )
+            }
+        } message: {
+            Text(alertMessage)
         }
     }
     
-    // MARK: - 真实照片压缩转 Base64
+    // MARK: - 生成轻量 720px Base64 给 AI 诊断
     private func getPayloadBase64() -> String {
-        guard let img = inputImage else { return capturedPhotoBase64 }
-        let maxSide: CGFloat = 720.0
-        let scale = min(maxSide / max(img.size.width, img.size.height), 1.0)
-        let targetSize = CGSize(width: img.size.width * scale, height: img.size.height * scale)
-        
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        let resized = renderer.image { _ in
-            img.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-        if let data = resized.jpegData(compressionQuality: 0.7) {
+        guard let img = previewBaseImage ?? inputImage else { return "dGVzdF9waG90b19iYXNlNjQ=" }
+        let scaled = LUTProcessor.shared.makePreviewImage(from: img, maxSide: 720.0)
+        if let data = scaled.jpegData(compressionQuality: 0.65) {
             return data.base64EncodedString()
         }
-        return capturedPhotoBase64
+        return "dGVzdF9waG90b19iYXNlNjQ="
     }
     
-    // MARK: - 加载拍后调色配方数据
-    private func loadRecipeData() {
+    // MARK: - 调用或取消云端 AI 调色诊断
+    private func loadAIRecipe() {
+        guard inputImage != nil else { return }
         isLoadingRecipe = true
-        let base64 = getPayloadBase64()
-        apiClient.fetchRetouchRecipe(photoBase64: base64) { result in
-            isLoadingRecipe = false
-            switch result {
-            case .success(let data):
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    self.recipe = data.recommendedRecipe.parameters
-                    self.critiqueText = data.aestheticDiagnosis.overallCritique
-                    self.styleNameZh = data.aestheticDiagnosis.styleNameZh
+        critiqueText = "正在连线 AI 摄影大师分析光影与色彩..."
+        
+        DispatchQueue.global(qos: .userInitiated).async {
+            let b64 = self.getPayloadBase64()
+            DispatchQueue.main.async {
+                guard self.isLoadingRecipe else { return }
+                self.apiClient.fetchRetouchRecipe(photoBase64: b64) { result in
+                    self.isLoadingRecipe = false
+                    switch result {
+                    case .success(let data):
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            self.recipe = data.recommendedRecipe.parameters
+                            self.critiqueText = data.aestheticDiagnosis.overallCritique
+                            let recPreset = FilterCatalog.resolve(idOrName: data.recommendedRecipe.lutId)
+                            if self.activePreset.isOriginal && !recPreset.isOriginal {
+                                self.activePreset = recPreset
+                                self.lutIntensity = Float(data.recommendedRecipe.lutIntensity)
+                            }
+                            self.styleNameZh = self.activePreset.isOriginal ? data.aestheticDiagnosis.styleNameZh : self.activePreset.nameZh
+                        }
+                        self.schedulePreviewRender()
+                    case .failure(let error):
+                        if (error as? URLError)?.code == .cancelled {
+                            self.critiqueText = "已取消 AI 自动诊断，请自由微调滤镜与滑块。"
+                        } else {
+                            self.critiqueText = "当前网络波动，可直接通过下方 15 档热门滤镜与 10 维滑块调色。"
+                        }
+                    }
                 }
-                self.applyColorGrading()
-            case .failure(let error):
-                self.critiqueText = "云端诊断已平滑降级，启用默认温暖胶片配方：\(error.localizedDescription)"
-                self.styleNameZh = "暖阳胶片"
-                self.applyColorGrading()
             }
         }
     }
     
-    // MARK: - CoreImage 毫秒级无损调色渲染
-    private func applyColorGrading() {
-        guard let source = inputImage, let ciImage = CIImage(image: source) else { return }
+    private func cancelAIRecipe() {
+        HapticEngine.shared.playCancel()
+        isLoadingRecipe = false
+        apiClient.cancelRetouchRequest()
+        critiqueText = "已取消 AI 自动诊断，可随时手动调整或点击重新分析。"
+    }
+    
+    // MARK: - 串行防 OOM 预览渲染 (最新代数生效，彻底消除拖动卡顿与乱序回跳)
+    private func schedulePreviewRender() {
+        guard let base = previewBaseImage else { return }
+        renderGeneration += 1
+        let targetGen = renderGeneration
+        let presetSnapshot = activePreset
+        let intensitySnapshot = lutIntensity
+        let recipeSnapshot = recipe
+        
+        renderQueue.async {
+            let rendered = LUTProcessor.shared.renderUIImage(
+                from: base,
+                preset: presetSnapshot,
+                lutIntensity: intensitySnapshot,
+                recipe: recipeSnapshot
+            )
+            DispatchQueue.main.async {
+                guard targetGen == self.renderGeneration, let img = rendered else { return }
+                self.gradedPreviewImage = img
+            }
+        }
+    }
+    
+    // MARK: - 全分辨率无损渲染并真实写入系统相册 (带权限与错误反馈)
+    private func saveFullResolutionToPhotos() {
+        guard let fullSource = inputImage else {
+            dismiss()
+            return
+        }
+        HapticEngine.shared.playLightTap()
+        isSaving = true
+        
+        let presetSnapshot = activePreset
+        let intensitySnapshot = lutIntensity
+        let recipeSnapshot = recipe
+        
         DispatchQueue.global(qos: .userInitiated).async {
-            var output = ciImage
+            let finalImage = LUTProcessor.shared.renderUIImage(
+                from: fullSource,
+                preset: presetSnapshot,
+                lutIntensity: intensitySnapshot,
+                recipe: recipeSnapshot
+            ) ?? fullSource
             
-            // 1. 曝光与对比度及饱和度 (CIColorControls)
-            if let filter = CIFilter(name: "CIColorControls") {
-                filter.setValue(output, forKey: kCIInputImageKey)
-                filter.setValue(self.recipe.exposure * 0.3, forKey: kCIInputBrightnessKey)
-                filter.setValue(max(0.0, 1.0 + self.recipe.contrast * 0.5), forKey: kCIInputContrastKey)
-                filter.setValue(max(0.0, 1.0 + self.recipe.saturation * 0.6 + self.recipe.vibrance * 0.4), forKey: kCIInputSaturationKey)
-                if let res = filter.outputImage {
-                    output = res
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else {
+                    DispatchQueue.main.async {
+                        self.isSaving = false
+                        self.shouldDismissAfterAlert = false
+                        self.alertTitle = "无法访问相册"
+                        self.alertMessage = "请在系统设置中允许灵瞳智拍添加照片到相册后再保存。"
+                        self.showAlert = true
+                    }
+                    return
                 }
-            }
-            
-            // 2. 色温调整 (CITemperatureAndTint)
-            if let tempFilter = CIFilter(name: "CITemperatureAndTint") {
-                tempFilter.setValue(output, forKey: kCIInputImageKey)
-                let neutral = CIVector(x: 6500, y: 0)
-                let target = CIVector(x: 6500 + CGFloat(self.recipe.temperature) * 25.0, y: CGFloat(self.recipe.tint) * 10.0)
-                tempFilter.setValue(neutral, forKey: "inputNeutral")
-                tempFilter.setValue(target, forKey: "inputTargetNeutral")
-                if let res = tempFilter.outputImage {
-                    output = res
-                }
-            }
-            
-            if let cgImage = self.ciContext.createCGImage(output, from: output.extent) {
-                let rendered = UIImage(cgImage: cgImage, scale: source.scale, orientation: source.imageOrientation)
-                DispatchQueue.main.async {
-                    self.gradedImage = rendered
+                
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
+                }) { success, error in
+                    DispatchQueue.main.async {
+                        self.isSaving = false
+                        if success {
+                            HapticEngine.shared.playSuccess()
+                            self.shouldDismissAfterAlert = true
+                            self.alertTitle = "已保存到相册"
+                            self.alertMessage = "应用了【\(self.styleNameZh)】的高清调色成片已写入 iPhone 系统相册。"
+                        } else {
+                            self.shouldDismissAfterAlert = false
+                            self.alertTitle = "保存失败"
+                            self.alertMessage = error?.localizedDescription ?? "写入相册时出现未知错误。"
+                        }
+                        self.showAlert = true
+                    }
                 }
             }
         }
@@ -147,134 +245,95 @@ public struct RetouchView: View {
     // MARK: - 顶部导航栏
     private var topNavigationBar: some View {
         HStack {
-            Button(action: { dismiss() }) {
+            Button(action: {
+                apiClient.cancelRetouchRequest()
+                dismiss()
+            }) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 18, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
-                    .background(Color.white.opacity(0.15))
+                    .frame(width: 38, height: 38)
+                    .background(Color.white.opacity(0.14))
                     .clipShape(Circle())
             }
+            .contentShape(Circle())
             
             Spacer()
             
             VStack(spacing: 2) {
                 Text(styleNameZh)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.4))
-                Text("AI 胶片美学配方")
-                    .font(.system(size: 11))
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.38))
+                Text("10 维无损调色工作台")
+                    .font(.system(size: 10.5))
                     .foregroundColor(.gray)
             }
             
             Spacer()
             
-            Button(action: {
-                // 保存照片至相册
-                if let target = gradedImage ?? inputImage {
-                    UIImageWriteToSavedPhotosAlbum(target, nil, nil, nil)
-                    showSavedAlert = true
-                } else {
-                    dismiss()
-                }
-            }) {
+            Button(action: saveFullResolutionToPhotos) {
                 HStack(spacing: 4) {
                     Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                     Text("保存成片")
                         .font(.system(size: 13, weight: .bold))
                 }
                 .foregroundColor(.black)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Color(red: 1.0, green: 0.85, blue: 0.4))
-                .cornerRadius(20)
+                .background(Color(red: 1.0, green: 0.85, blue: 0.38))
+                .cornerRadius(18)
             }
+            .disabled(isSaving)
+            .contentShape(Capsule())
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
     }
     
-    // MARK: - 成片预览与长按对比手势
+    // MARK: - 成片预览区 (长按丝滑对比原片)
     private var imagePreviewSection: some View {
         ZStack(alignment: .bottomTrailing) {
-            let displayImg = isComparingOriginal ? inputImage : (gradedImage ?? inputImage)
+            let displayImg = isComparingOriginal ? (previewBaseImage ?? inputImage) : (gradedPreviewImage ?? previewBaseImage ?? inputImage)
             if let img = displayImg {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFit()
-                    .cornerRadius(16)
+                    .cornerRadius(14)
                     .overlay(
                         VStack {
-                            if isLoadingRecipe {
-                                ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                    .scaleEffect(1.3)
-                                    .padding(12)
-                                    .background(Color.black.opacity(0.6))
-                                    .cornerRadius(10)
-                            }
                             Spacer()
                             if isComparingOriginal {
-                                Text("【正在对比原图】")
-                                    .font(.system(size: 14, weight: .bold))
+                                Text("正在对比原片")
+                                    .font(.system(size: 13, weight: .bold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
                                     .background(Color.black.opacity(0.75))
                                     .cornerRadius(8)
-                                    .padding(.bottom, 20)
+                                    .padding(.bottom, 16)
                             }
                         }
                     )
-                    .frame(maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 6)
             } else {
-                // 成片模拟图 (调色效果 / 原图切换)
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(
-                        LinearGradient(
-                            colors: isComparingOriginal
-                                ? [Color(red: 0.4, green: 0.3, blue: 0.25), Color(red: 0.1, green: 0.05, blue: 0.05)]
-                                : [Color(red: 1.0, green: 0.55, blue: 0.2), Color(red: 0.85, green: 0.3, blue: 0.15), Color(red: 0.15, green: 0.1, blue: 0.15)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        VStack {
-                            if isLoadingRecipe {
-                                ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                    .scaleEffect(1.3)
-                            }
-                            Spacer()
-                            if isComparingOriginal {
-                                Text("【正在对比原图】")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(8)
-                                    .background(Color.black.opacity(0.6))
-                                    .cornerRadius(8)
-                                    .padding(.bottom, 20)
-                            }
-                        }
-                    )
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(Color(white: 0.12))
+                    .overlay(Text("未载入照片").foregroundColor(.gray))
                     .frame(maxHeight: .infinity)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(16)
             }
             
-            // 对比原图提示徽章
-            Text("长按画面对比原片")
-                .font(.system(size: 12))
-                .foregroundColor(.white.opacity(0.8))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.5))
-                .cornerRadius(12)
-                .padding(28)
+            Text("长按对比原片")
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.55))
+                .cornerRadius(10)
+                .padding(24)
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
@@ -283,76 +342,153 @@ public struct RetouchView: View {
         )
     }
     
-    // MARK: - AI 诊断点评卡片
-    private var aiCritiqueCard: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 18))
-                .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.4))
-                .padding(.top, 2)
+    // MARK: - 15 档热门滤镜快速切换轨
+    private var lutSelectorRail: some View {
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FilterCatalog.allPresets) { preset in
+                        let isSelected = (activePreset.id == preset.id)
+                        Button(action: {
+                            HapticEngine.shared.playLightTap()
+                            activePreset = preset
+                            lutIntensity = preset.defaultIntensity
+                        }) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(LinearGradient(colors: preset.swatchColors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    .frame(width: 9, height: 9)
+                                Text(preset.nameZh)
+                                    .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
+                                    .foregroundColor(isSelected ? .black : .white)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(isSelected ? Color(red: 1.0, green: 0.85, blue: 0.38) : Color.white.opacity(0.12))
+                            .clipShape(Capsule())
+                        }
+                        .contentShape(Capsule())
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
             
-            VStack(alignment: .leading, spacing: 4) {
+            if !activePreset.isOriginal {
+                HStack(spacing: 8) {
+                    Text("滤镜强度")
+                        .font(.system(size: 11))
+                        .foregroundColor(.gray)
+                    Slider(value: Binding(
+                        get: { Double(lutIntensity) },
+                        set: { lutIntensity = Float($0) }
+                    ), in: 0.0...1.0, step: 0.05)
+                    .accentColor(Color(red: 1.0, green: 0.85, blue: 0.38))
+                    Text("\(Int(lutIntensity * 100))%")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.38))
+                        .frame(width: 36, alignment: .trailing)
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+    
+    // MARK: - AI 诊断卡片 (支持随时取消或一键重测)
+    private var aiCritiqueCard: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if isLoadingRecipe {
+                ProgressView()
+                    .progressViewStyle(CircularProgressViewStyle(tint: Color(red: 1.0, green: 0.85, blue: 0.38)))
+                    .scaleEffect(0.85)
+            } else {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 16))
+                    .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.38))
+            }
+            
+            VStack(alignment: .leading, spacing: 2) {
                 Text("AI 摄影大师诊断")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.4))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.38))
                 Text(critiqueText)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.9))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.88))
                     .lineLimit(2)
             }
             
             Spacer()
+            
+            if isLoadingRecipe {
+                Button("取消") {
+                    cancelAIRecipe()
+                }
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(Color.red.opacity(0.78))
+                .clipShape(Capsule())
+            } else {
+                Button("AI 调色") {
+                    HapticEngine.shared.playLightTap()
+                    loadAIRecipe()
+                }
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(.black)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(red: 1.0, green: 0.85, blue: 0.38))
+                .clipShape(Capsule())
+            }
         }
-        .padding(14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .background(Color.white.opacity(0.08))
-        .cornerRadius(14)
+        .cornerRadius(12)
         .padding(.horizontal, 16)
-        .padding(.bottom, 8)
+        .padding(.vertical, 4)
     }
     
-    // MARK: - 10 项专业参数滑块工作台
+    // MARK: - 10 项全量真实生效的专业滑块面板
     private var slidersWorkspace: some View {
-        VStack(spacing: 8) {
-            // 分类 Segmented Control
+        VStack(spacing: 6) {
             HStack(spacing: 0) {
                 TabButton(title: "基础光影", index: 0, currentTab: $selectedTab)
                 TabButton(title: "色彩科学", index: 1, currentTab: $selectedTab)
                 TabButton(title: "质感风格", index: 2, currentTab: $selectedTab)
             }
             .background(Color.white.opacity(0.06))
-            .cornerRadius(10)
+            .cornerRadius(9)
             .padding(.horizontal, 16)
+            .padding(.top, 6)
             
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 12) {
+                VStack(spacing: 11) {
                     if selectedTab == 0 {
-                        // 基础光影 4 项
                         SliderRow(name: "曝光", value: $recipe.exposure, range: -1.0...1.0, step: 0.02)
                         SliderRow(name: "对比度", value: $recipe.contrast, range: -1.0...1.0, step: 0.02)
                         SliderRow(name: "高光压制", value: $recipe.highlights, range: -1.0...1.0, step: 0.02)
                         SliderRow(name: "阴影提亮", value: $recipe.shadows, range: -1.0...1.0, step: 0.02)
                     } else if selectedTab == 1 {
-                        // 色彩科学 4 项
                         SliderRow(name: "色温", value: $recipe.temperature, range: -30.0...30.0, step: 1.0)
                         SliderRow(name: "色调", value: $recipe.tint, range: -20.0...20.0, step: 1.0)
                         SliderRow(name: "自然饱和度", value: $recipe.vibrance, range: -1.0...1.0, step: 0.02)
                         SliderRow(name: "饱和度", value: $recipe.saturation, range: -1.0...1.0, step: 0.02)
                     } else {
-                        // 质感风格 2 项
-                        SliderRow(name: "暗角", value: $recipe.vignette, range: -1.0...0.0, step: 0.02)
+                        SliderRow(name: "镜头暗角", value: $recipe.vignette, range: -1.0...0.0, step: 0.02)
                         SliderRow(name: "胶片颗粒", value: $recipe.grain, range: 0.0...0.5, step: 0.01)
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 6)
             }
-            .frame(height: 180)
+            .frame(height: 155)
         }
         .background(Color(white: 0.08))
     }
 }
 
-// MARK: - 滑块行组件
 private struct SliderRow: View {
     let name: String
     @Binding var value: Double
@@ -362,22 +498,19 @@ private struct SliderRow: View {
     var body: some View {
         HStack {
             Text(name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.white.opacity(0.8))
-                .frame(width: 80, alignment: .leading)
-            
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.white.opacity(0.82))
+                .frame(width: 76, alignment: .leading)
             Slider(value: $value, in: range, step: step)
-                .accentColor(Color(red: 1.0, green: 0.85, blue: 0.4))
-            
+                .accentColor(Color(red: 1.0, green: 0.85, blue: 0.38))
             Text(String(format: "%+.2f", value))
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.4))
-                .frame(width: 55, alignment: .trailing)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.38))
+                .frame(width: 52, alignment: .trailing)
         }
     }
 }
 
-// MARK: - 标签切换按钮
 private struct TabButton: View {
     let title: String
     let index: Int
@@ -386,11 +519,11 @@ private struct TabButton: View {
     var body: some View {
         Button(action: { currentTab = index }) {
             Text(title)
-                .font(.system(size: 13, weight: currentTab == index ? .bold : .regular))
+                .font(.system(size: 12.5, weight: currentTab == index ? .bold : .regular))
                 .foregroundColor(currentTab == index ? .black : .white.opacity(0.7))
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(currentTab == index ? Color(red: 1.0, green: 0.85, blue: 0.4) : Color.clear)
+                .padding(.vertical, 7)
+                .background(currentTab == index ? Color(red: 1.0, green: 0.85, blue: 0.38) : Color.clear)
                 .cornerRadius(8)
         }
     }

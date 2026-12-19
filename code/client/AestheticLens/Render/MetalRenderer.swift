@@ -3,21 +3,43 @@ import Metal
 import MetalKit
 import CoreMedia
 import CoreVideo
+import QuartzCore
+import simd
 
-/// Metal 零拷贝片元渲染器 (目标 60fps 稳定输出，零显存泄漏)
+private struct VertexUniforms {
+    var uvScale: SIMD2<Float>
+}
+
+private struct FilterUniforms {
+    var intensity: Float
+    var vignette: Float
+    var grain: Float
+    var time: Float
+}
+
+/// Metal 零拷贝片元渲染器 (v3.0：AspectFill 零拉伸 + LUT 内存字典缓存 + 零主线程重复读盘 + 动态颗粒暗角)
 public final class MetalRenderer: NSObject, MTKViewDelegate {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     
-    // 渲染管线与状态
     private var pipelineState: MTLRenderPipelineState?
     private var passThroughPipelineState: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
-    private var currentTexture: MTLTexture?
-    private var lutTexture: MTLTexture?
     
-    // 实时滤镜强度 (0.0 ~ 1.0)
+    private let frameLock = NSLock()
+    private var currentTexture: MTLTexture?
+    
+    // 内存纹理缓存字典：每张 LUT 整个生命周期最多从磁盘解码一次，切滤镜 0ms 瞬切无卡顿
+    private var lutTextureCache: [String: MTLTexture] = [:]
+    private var activeLutTexture: MTLTexture?
+    private var currentPresetId: String = FilterCatalog.natural.id
+    private let textureLoader: MTKTextureLoader
+    
+    // 当前滤镜实时参数
     public var lutIntensity: Float = 0.85
+    public var vignetteStrength: Float = 0.0
+    public var grainStrength: Float = 0.0
+    private var startTimestamp: CFTimeInterval = CACurrentMediaTime()
     
     public override init() {
         guard let defaultDevice = MTLCreateSystemDefaultDevice(),
@@ -26,6 +48,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate {
         }
         self.device = defaultDevice
         self.commandQueue = queue
+        self.textureLoader = MTKTextureLoader(device: defaultDevice)
         super.init()
         
         setupTextureCache()
@@ -45,68 +68,68 @@ public final class MetalRenderer: NSObject, MTKViewDelegate {
             return
         }
         
-        // 1. 直通原画管线 (PassThrough)
         if let passFragmentFunc = defaultLibrary.makeFunction(name: "passThroughFragmentShader") {
             let passDesc = MTLRenderPipelineDescriptor()
             passDesc.vertexFunction = vertexFunc
             passDesc.fragmentFunction = passFragmentFunc
             passDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            do {
-                self.passThroughPipelineState = try device.makeRenderPipelineState(descriptor: passDesc)
-            } catch {
-                print("[MetalRenderer] 直通管线创建失败: \(error)")
-            }
+            self.passThroughPipelineState = try? device.makeRenderPipelineState(descriptor: passDesc)
         }
         
-        // 2. 3D LUT 胶片滤镜管线
         if let lutFragmentFunc = defaultLibrary.makeFunction(name: "lutFragmentShader") {
             let lutDesc = MTLRenderPipelineDescriptor()
             lutDesc.vertexFunction = vertexFunc
             lutDesc.fragmentFunction = lutFragmentFunc
             lutDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            do {
-                self.pipelineState = try device.makeRenderPipelineState(descriptor: lutDesc)
-            } catch {
-                print("[MetalRenderer] LUT 管线创建失败: \(error)")
-            }
+            self.pipelineState = try? device.makeRenderPipelineState(descriptor: lutDesc)
         }
     }
     
-    /// 加载 512x512 3D LUT PNG 纹理
-    public func loadLUT(from url: URL) {
-        let loader = MTKTextureLoader(device: device)
-        do {
+    /// 切换预设滤镜 (内存缓存 + 严格去重，彻底杜绝重复读盘卡死)
+    public func applyPreset(_ preset: FilterPreset, intensity: Float) {
+        self.lutIntensity = intensity
+        self.vignetteStrength = preset.defaultVignette
+        self.grainStrength = preset.defaultGrain
+        
+        // 同一个滤镜直接返回，只更新浮点强度，0 磁盘与纹理开销
+        if preset.id == currentPresetId {
+            return
+        }
+        currentPresetId = preset.id
+        
+        guard let resourceName = preset.resourceName else {
+            self.activeLutTexture = nil
+            return
+        }
+        
+        // 命中内存缓存：0ms 瞬切
+        if let cached = lutTextureCache[resourceName] {
+            self.activeLutTexture = cached
+            return
+        }
+        
+        // 首次加载时异步从 Bundle 解码，不卡主线程
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self = self,
+                  let url = Bundle.main.url(forResource: resourceName, withExtension: "png") else {
+                return
+            }
             let options: [MTKTextureLoader.Option: Any] = [
                 .SRGB: false,
                 .generateMipmaps: false
             ]
-            self.lutTexture = try loader.newTexture(URL: url, options: options)
-            print("[MetalRenderer] 成功加载 LUT 纹理: \(url.lastPathComponent)")
-        } catch {
-            print("[MetalRenderer] 加载 LUT 纹理失败: \(error)")
+            if let texture = try? self.textureLoader.newTexture(URL: url, options: options) {
+                DispatchQueue.main.async {
+                    self.lutTextureCache[resourceName] = texture
+                    if self.currentPresetId == preset.id {
+                        self.activeLutTexture = texture
+                    }
+                }
+            }
         }
     }
     
-    /// 切换预设滤镜 (支持自然原画与预置胶片)
-    public func applyPreset(_ presetName: String) {
-        if presetName == "自然原画" || presetName.lowercased() == "natural" {
-            self.lutTexture = nil
-            return
-        }
-        let fileName: String
-        switch presetName {
-        case "落日暖调": fileName = "lut_film_warm_01"
-        case "纯净清透": fileName = "lut_clean_bright_02"
-        case "赛博青橙": fileName = "lut_cyber_teal_orange_03"
-        case "德味黑白": fileName = "lut_mono_contrast_04"
-        default: fileName = "lut_film_warm_01"
-        }
-        if let url = Bundle.main.url(forResource: fileName, withExtension: "png") {
-            loadLUT(from: url)
-        }
-    }
-    
-    /// 从 AVCaptureSession 的 CMSampleBuffer 提取纹理 (零拷贝)
+    /// 从 AVCaptureSession 的 CMSampleBuffer 零拷贝更新相机纹理
     public func updateFrame(_ sampleBuffer: CMSampleBuffer) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let textureCache = self.textureCache else { return }
@@ -127,8 +150,10 @@ public final class MetalRenderer: NSObject, MTKViewDelegate {
             &cvTexture
         )
         
-        if status == kCVReturnSuccess, let cvTex = cvTexture {
-            self.currentTexture = CVMetalTextureGetTexture(cvTex)
+        if status == kCVReturnSuccess, let cvTex = cvTexture, let metalTex = CVMetalTextureGetTexture(cvTex) {
+            frameLock.lock()
+            self.currentTexture = metalTex
+            frameLock.unlock()
         }
     }
     
@@ -140,8 +165,11 @@ public final class MetalRenderer: NSObject, MTKViewDelegate {
               let renderPassDesc = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer() else { return }
         
-        guard let camTexture = currentTexture else {
-            // 首帧到达前的兜底清屏
+        frameLock.lock()
+        let camTexture = self.currentTexture
+        frameLock.unlock()
+        
+        guard let camTex = camTexture else {
             if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDesc) {
                 encoder.endEncoding()
             }
@@ -150,21 +178,48 @@ public final class MetalRenderer: NSObject, MTKViewDelegate {
             return
         }
         
-        // 渲染分支：如果有 LUT 则走 3D LUT 片元着色器；否则走直通着色器显示原画
-        if let lutTex = lutTexture, let pipeline = pipelineState {
+        // 计算精确 AspectFill UV 缩放比例 (彻底消除 4:3 画面塞进全面屏被拉长的问题)
+        let texW = Float(camTex.width)
+        let texH = Float(camTex.height)
+        let viewW = max(Float(view.drawableSize.width), 1.0)
+        let viewH = max(Float(view.drawableSize.height), 1.0)
+        
+        let texAspect = texW / max(texH, 1.0)
+        let viewAspect = viewW / viewH
+        
+        var uvScale = SIMD2<Float>(1.0, 1.0)
+        if texAspect > viewAspect {
+            // 相机画面更宽 (如 3:4 对比 9:19.5)：左右等比裁切
+            uvScale = SIMD2<Float>(viewAspect / texAspect, 1.0)
+        } else {
+            // 相机画面更窄：上下等比裁切
+            uvScale = SIMD2<Float>(1.0, texAspect / viewAspect)
+        }
+        var vertexUniforms = VertexUniforms(uvScale: uvScale)
+        
+        if let lutTex = activeLutTexture, lutIntensity > 0.005, let pipeline = pipelineState {
             if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDesc) {
                 encoder.setRenderPipelineState(pipeline)
-                encoder.setFragmentTexture(camTexture, index: 0)
+                encoder.setVertexBytes(&vertexUniforms, length: MemoryLayout<VertexUniforms>.size, index: 0)
+                encoder.setFragmentTexture(camTex, index: 0)
                 encoder.setFragmentTexture(lutTex, index: 1)
-                var intensity = self.lutIntensity
-                encoder.setFragmentBytes(&intensity, length: MemoryLayout<Float>.size, index: 0)
+                
+                let elapsed = Float((CACurrentMediaTime() - startTimestamp).truncatingRemainder(dividingBy: 100.0))
+                var filterUniforms = FilterUniforms(
+                    intensity: lutIntensity,
+                    vignette: vignetteStrength,
+                    grain: grainStrength,
+                    time: elapsed
+                )
+                encoder.setFragmentBytes(&filterUniforms, length: MemoryLayout<FilterUniforms>.size, index: 0)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
                 encoder.endEncoding()
             }
         } else if let passThrough = passThroughPipelineState {
             if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDesc) {
                 encoder.setRenderPipelineState(passThrough)
-                encoder.setFragmentTexture(camTexture, index: 0)
+                encoder.setVertexBytes(&vertexUniforms, length: MemoryLayout<VertexUniforms>.size, index: 0)
+                encoder.setFragmentTexture(camTex, index: 0)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
                 encoder.endEncoding()
             }

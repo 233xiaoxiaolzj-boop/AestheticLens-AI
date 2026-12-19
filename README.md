@@ -90,33 +90,37 @@ F:\test1\1\AI camera/ (与 F:\AI_Workspaces\AestheticLens-AI 保持实时镜像)
 |     ├── **`Package.swift`** | 文件 | **Swift Package Manager (SPM) 依赖包描述文件**。支持现代 Swift 模块化引入与自动化测试。 |
 |     ├── **`dist/`** | 目录 | **【安装包归档目录】**。存放云端 GitHub Actions macOS-14 虚拟机流水线全自动构建输出的免证书原生安装包 `AestheticLens.ipa`（大小 2.67MB），专供 Windows 用户通过数据线免 Mac 直装。 |
 |     └── **`AestheticLens/`** | 目录 | **iPhone 原生客户端主应用包**。 |
-|         ├── `Info.plist` | 文件 | **权限声明与元数据配置**。声明相机、传感器与相册访问权限文案（严格符合 App Store 4.x 审核准则与 PIPL）。 |
+|         ├── `Info.plist` | 文件 | **权限声明与元数据配置**。声明相机、麦克风录音、运动传感器与相册读写权限说明（v3.0.0，要求 `arm64` + `metal`）。 |
 |         ├── **`App/`** | 目录 | **App 程序生命周期入口**。 |
 |         │   └── `AestheticLensApp.swift` | 文件 | **SwiftUI 主入口**。加载暗色主题，初始化根视图 `CameraView`。 |
 |         ├── **`Models/`** | 目录 | **客户端领域数据模型库**。与云端 OpenAPI 契约严格字段级对齐。 |
 |         │   ├── `CompositionModels.swift` | 文件 | **构图与机位位姿数据结构**。包含归一化裁剪框 `CropBox`、空间移动向量 `NavigationVector`、场景诊断与统一信封。 |
 |         │   ├── `RetouchModels.swift` | 文件 | **拍后调色工作台数据结构**。包含 AI 诊断分析、目标风格与 10 项专业参数滑块模型 `RecipeParameters`。 |
-|         │   └── **`VideoRetouchModels.swift`** | 文件 | **【REQ-13 新增】成品视频调色数据模型**。定义视频元数据 `VideoMeta`、多关键帧抽取实体 `KeyframeItem`、运镜与色彩连续性诊断及全局视频调色配方。 |
-|         ├── **`Services/`** | 目录 | **核心硬件与底层服务层**。驱动硬件传感器与端云通信。 |
-|         │   ├── `CameraManager.swift` | 文件 | **相机管线管理服务**。封装 `AVCaptureSession`，负责相机权限申请、最高画质捕获、原生多摄硬件发现、**对标手机摄像头 0.5x~10.0x 连续变焦与严格 0.1x 精度步进算法**，并向渲染器分发 `CMSampleBuffer`。 |
-|         │   ├── `MotionManager.swift` | 文件 | **CoreMotion 60Hz 姿态解算服务**。实时采集陀螺仪与加速度计，解算 Pitch/Roll 物理角度，并在绝对倾角 $<0.5^\circ$ 时发布吸附对齐状态。 |
-|         │   ├── `APIClient.swift` | 文件 | **端云通信中台客户端**。实现生产 Live API 与离线 Mock 桩的自由切换，管理 JWT 凭证与 `/health` 连通性探测；具备 15.0s 跨国网络弹性超时、401 令牌自动续发重试与网络波动自动兜底自愈机制。 |
-|         │   ├── `VideoPlayerService.swift` | 文件 | **【REQ-13 新增】视频播放与导出管线服务**。基于 AVFoundation 驱动视频播放、毫秒级进度拖拽跳转（Scrubbing）、多关键帧异步抽取、以及 Metal 硬件加速压制导出。 |
-|         │   └── **`RealtimeCompositionEngine.swift`** | 文件 | **【核心新增：AI 实时构图指挥引擎】**。对标三星 Galaxy Shot Suggestion 与谷歌 Pixel Guided Frame 的双闭环协同架构，以 60Hz 采样率与用户手机物理动作毫秒级同步，实时指挥前后左右与俯仰机位移动；当精准移动到位时瞬间触发翠绿锁定动效与 Taptic Engine 成功震颤！ |
-|         ├── **`Render/`** | 目录 | **Apple Metal GPU 实时渲染管线**。 |
-|         │   ├── `MetalRenderer.swift` | 文件 | **Metal 零拷贝片元着色渲染器**。通过 `CVMetalTextureCache` 实现相机视频流零内存拷贝上屏，锁定 60fps 满帧运行，零显存泄漏。 |
-|         │   ├── `MetalView.swift` | 文件 | **SwiftUI 桥接视图**。封装 `MTKView`，将 Metal 渲染管道无缝嵌入 SwiftUI 响应式视图树。 |
-|         │   └── **`Shaders.metal`** | 文件 | **Metal 片元着色器 (MSL)**。实现 512x512 3D LUT 切片插值与实时色彩渲染，锁定 60fps 满帧运行。 |
+|         │   ├── `VideoRetouchModels.swift` | 文件 | **成品视频调色数据模型**。定义视频元数据 `VideoMeta`、多关键帧抽取实体 `KeyframeItem`、运镜与色彩连续性诊断及全局视频调色配方。 |
+|         │   └── `FilterCatalog.swift` | 文件 | **15 档热门滤镜统一目录 (SSOT)**。收纳自然原画及 14 套短视频/胶片风格（富士 NC/CC、CCD 冷白、柯达暖阳、理光 GR、蓝调时刻、美拉德焦糖、王家卫港风、日系空气、奶油蜜桃、森系冷绿、鲜食通透、电影青橙、徕卡黑白）的默认强度、暗角、颗粒、色标与别名映射。 |
+|         ├── **`Services/`** | 目录 | **核心硬件与底层服务层**。驱动硬件传感器、触觉马达与端云通信。 |
+|         │   ├── `CameraManager.swift` | 文件 | **相机三队列解耦管线服务**。拆分会话、变焦对焦与 60fps 视频帧三条队列，基于 `virtualDeviceSwitchOverVideoZoomFactors` 精准换算 0.5x~10.0x 真多摄变焦与硬件 `ramp` 推拉，支持视频流最新帧零快门延迟抓图、点击对焦测光、前置镜像、录音与切回后置恢复三摄。 |
+|         │   ├── `HapticEngine.swift` | 文件 | **Taptic Engine 机械马达触觉引擎**。常驻复用并提前预热触觉发生器，滑过每 0.1x 刻度触发清脆细齿微震，经过 0.5x/1x/2x/3x/5x 关键光学焦段触发沉稳阻尼顿挫感。 |
+|         │   ├── `MotionManager.swift` | 文件 | **CoreMotion 竖屏重力姿态解算服务**。30Hz 采集重力向量解算竖握左右翻滚与仰俯角，供独立水平仪和构图引擎订阅，不拖累主界面重绘。 |
+|         │   ├── `APIClient.swift` | 文件 | **可随时取消的端云通信中台**。管理 JWT 凭证、12s~16s 弹性超时与防死循环 401 自动续签，保存每个 `URLSessionDataTask` 句柄，支持随时取消构图/照片/视频 AI 请求。 |
+|         │   ├── `VideoPlayerService.swift` | 文件 | **视频实时调色播放与硬件导出服务**。基于 `AVVideoComposition` 实时 GPU 渲染 3D LUT 与 10 维滑块并支持原片对比，通过 `AVAssetExportSession` 真实硬件压制 MP4 并写入系统相册。 |
+|         │   └── `RealtimeCompositionEngine.swift` | 文件 | **端侧 Vision + 云端异步实时构图引擎**。本地 12Hz 运行人脸与显著性主体识别，结合陀螺仪水平实时同步指挥镜头移动，后台异步连线云端 Qwen-VL 且随时支持一键取消退出。 |
+|         ├── **`Render/`** | 目录 | **Apple Metal & CoreImage 实时渲染管线**。 |
+|         │   ├── `MetalRenderer.swift` | 文件 | **Metal 零拷贝缓存渲染器**。支持 AspectFill 精准等比裁切消除全面屏画面拉伸，内置 LUT 纹理内存缓存与严格去重，切换 15 档滤镜零卡顿。 |
+|         │   ├── `MetalView.swift` | 文件 | **常驻 SwiftUI Metal 桥接容器**。原画时自动暂停隐藏节省电量，切换滤镜 0ms 唤醒无黑闪。 |
+|         │   ├── `Shaders.metal` | 文件 | **Metal 片元与顶点着色器 (MSL)**。实现等比 UV 裁切、512x512 3D LUT 三线性插值、柔和光学暗角与细腻动态胶片颗粒。 |
+|         │   └── `LUTProcessor.swift` | 文件 | **统一 CoreImage 色彩引擎**。将 512x512 PNG 缓存为 64x64x64 `CIColorCube`，统一驱动照片预览/全分辨率保存与视频实时调色/导出，完整实现全部 10 维无损滑块。 |
 |         ├── **`Resources/`** | 目录 | **客户端静态资源包**。收纳滤镜贴图与本地模型资源。 |
-|         │   └── **`luts/`** | 目录 | **512x512 3D LUT 胶片纹理贴图库**。收纳 4 套经典胶片滤镜（`lut_film_warm_01.png`、`lut_clean_bright_02.png`、`lut_cyber_teal_orange_03.png`、`lut_mono_contrast_04.png`）与基准贴图。 |
+|         │   └── **`luts/`** | 目录 | **15 张 512x512 3D LUT 胶片纹理库**。包含基准恒等图及全部 14 套专业色彩科学生成的 3D LUT PNG，与 `code/static/luts/` 保持 100% 同步。 |
 |         └── **`Views/`** | 目录 | **用户界面与 HUD 视觉呈现层**。 |
-|             ├── `CameraView.swift` | 文件 | **取景器主视图**。聚合全屏相机底图、中心水平仪、AR 构图框、顶部状态微标、照片/视频模式轮播、快门、**对标苹果原生相机同款无级手势滑动刻度盘（Zoom Dial Wheel，纯手势左右滑动无级设置，滑动精度严格 0.1x，齿轮微阻尼触感震动，松手 1.5 秒自动优雅收拢）**。 |
-|             ├── `LevelGaugeView.swift` | 文件 | **动态水平仪 HUD 视图**。展示 60Hz 响应的中心十字微光准星，水平对准时呈现亮绿色并带有柔光呼吸感。 |
-|             ├── `NavigationOverlayView.swift` | 文件 | **【实时构图 HUD 呈现层】**。渲染动态黄金目标裁切框、中心目标圆环、随手机动作 60Hz 游走的灵动准星与磁吸引导线；移动到最佳位置时瞬间蜕变为荧光翠绿与脉冲光环，胶囊高亮显示“✨ 已移动到最佳构图位置！”。 |
-|             ├── `SettingsView.swift` | 文件 | **系统设置与关于视图**。展示偏好开关与隐私声明；**在版本号文本上监听连续三击手势（`count: 3`）唤出隐藏调试中台**。 |
-|             ├── `DebugSourceSheet.swift` | 文件 | **隐藏调试面板 (现场防翻车双保险)**。提供一键切换【在线云端模式】与【本地 Mock 模式】，并提供网络连通性实时状态探测。 |
-|             ├── `RetouchView.swift` | 文件 | **拍后照片专业调色工作台主视图 (REQ-12)**。提供成片高清预览、长按对比原片手势、AI 摄影大师美学诊断卡片、以及 10 个专业无损滑块微调面板。 |
-|             └── **`VideoRetouchView.swift`** | 文件 | **【REQ-13 新增】成品视频 AI 调色与滤镜调试工作台主视图**。提供 16:9 动态视频视窗、60FPS Metal 实时色彩渲染、播放/暂停/Scrubbing 进度条、AI 运镜连贯性诊断、10 项专业无损滑块微调、长按实时比对无滤镜原片、以及硬件加速导出成品视频。 |
+|             ├── `CameraView.swift` | 文件 | **防重绘取景器主视图**。解耦高频传感器订阅，集成点击对焦框、15 档带色标滤镜滑轨与强度条、独立 AI 开关与醒目【取消 AI】按钮、双指捏合马达变焦与拍后带滤镜衔接。 |
+|             ├── `ZoomDialControl.swift` | 文件 | **独立 Canvas 机械刻度变焦轮盘**。用 `Canvas` 绘制 0.5x~10.0x 精确 8pt 步距刻度，单指从预设圆圈无缝滑入展开，配合 `HapticEngine` 实现每 0.1x 马达微震。 |
+|             ├── `LevelGaugeView.swift` | 文件 | **独立动态水平仪 HUD**。单独订阅 `MotionManager`，竖握机身水平误差 $<1.0^\circ$ 时亮绿吸附。 |
+|             ├── `NavigationOverlayView.swift` | 文件 | **实时构图追踪 HUD**。绘制三分参考线、Vision 实时主体框、目标黄金圆环与引导虚线，主体落位且水平达标时亮起翠绿边框并提示已到位。 |
+|             ├── `SettingsView.swift` | 文件 | **系统设置与关于视图**。展示偏好开关与隐私说明，版本号连续三击唤出隐藏调试中台。 |
+|             ├── `DebugSourceSheet.swift` | 文件 | **隐藏调试面板**。提供在线云端与离线 Mock 模式切换、服务器地址切换与连通性测试。 |
+|             ├── `RetouchView.swift` | 文件 | **拍后照片 10 维无损调色工作台**。支持 15 档热门滤镜与强度调节、1440px 降采样防 OOM 实时预览、随时取消 AI 诊断、长按对比原片及全分辨率真实保存相册。 |
+|             └── `VideoRetouchView.swift` | 文件 | **成品视频实时 GPU 调色工作台**。支持 15 档热门滤镜与 10 维滑块实时视频预览、真实多关键帧上传 AI 分析（可随时取消）、按住对比原片及真 MP4 硬件导出入相册。 |
 
 ---
 

@@ -31,6 +31,20 @@
 		1022 /* lut_identity.png in Resources */ = {isa = PBXBuildFile; fileRef = 2022 /* lut_identity.png */; };
 		1023 /* lut_mono_contrast_04.png in Resources */ = {isa = PBXBuildFile; fileRef = 2023 /* lut_mono_contrast_04.png */; };
 		1024 /* RealtimeCompositionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2024 /* RealtimeCompositionEngine.swift */; };
+		1025 /* FilterCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2025 /* FilterCatalog.swift */; };
+		1026 /* HapticEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2026 /* HapticEngine.swift */; };
+		1027 /* LUTProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2027 /* LUTProcessor.swift */; };
+		1028 /* ZoomDialControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2028 /* ZoomDialControl.swift */; };
+		1029 /* lut_fuji_nc.png in Resources */ = {isa = PBXBuildFile; fileRef = 2029 /* lut_fuji_nc.png */; };
+		1030 /* lut_fuji_cc.png in Resources */ = {isa = PBXBuildFile; fileRef = 2030 /* lut_fuji_cc.png */; };
+		1031 /* lut_ccd_cool.png in Resources */ = {isa = PBXBuildFile; fileRef = 2031 /* lut_ccd_cool.png */; };
+		1032 /* lut_ricoh_gr.png in Resources */ = {isa = PBXBuildFile; fileRef = 2032 /* lut_ricoh_gr.png */; };
+		1033 /* lut_blue_hour.png in Resources */ = {isa = PBXBuildFile; fileRef = 2033 /* lut_blue_hour.png */; };
+		1034 /* lut_maillard.png in Resources */ = {isa = PBXBuildFile; fileRef = 2034 /* lut_maillard.png */; };
+		1035 /* lut_hk_neon.png in Resources */ = {isa = PBXBuildFile; fileRef = 2035 /* lut_hk_neon.png */; };
+		1036 /* lut_japanese_air.png in Resources */ = {isa = PBXBuildFile; fileRef = 2036 /* lut_japanese_air.png */; };
+		1037 /* lut_cream_peach.png in Resources */ = {isa = PBXBuildFile; fileRef = 2037 /* lut_cream_peach.png */; };
+		1038 /* lut_forest_olive.png in Resources */ = {isa = PBXBuildFile; fileRef = 2038 /* lut_forest_olive.png */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -60,6 +74,20 @@
 		2022 /* lut_identity.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_identity.png; sourceTree = "<group>"; };
 		2023 /* lut_mono_contrast_04.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_mono_contrast_04.png; sourceTree = "<group>"; };
 		2024 /* RealtimeCompositionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealtimeCompositionEngine.swift; sourceTree = "<group>"; };
+		2025 /* FilterCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilterCatalog.swift; sourceTree = "<group>"; };
+		2026 /* HapticEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HapticEngine.swift; sourceTree = "<group>"; };
+		2027 /* LUTProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LUTProcessor.swift; sourceTree = "<group>"; };
+		2028 /* ZoomDialControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoomDialControl.swift; sourceTree = "<group>"; };
+		2029 /* lut_fuji_nc.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_fuji_nc.png; sourceTree = "<group>"; };
+		2030 /* lut_fuji_cc.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_fuji_cc.png; sourceTree = "<group>"; };
+		2031 /* lut_ccd_cool.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_ccd_cool.png; sourceTree = "<group>"; };
+		2032 /* lut_ricoh_gr.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_ricoh_gr.png; sourceTree = "<group>"; };
+		2033 /* lut_blue_hour.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_blue_hour.png; sourceTree = "<group>"; };
+		2034 /* lut_maillard.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_maillard.png; sourceTree = "<group>"; };
+		2035 /* lut_hk_neon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_hk_neon.png; sourceTree = "<group>"; };
+		2036 /* lut_japanese_air.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_japanese_air.png; sourceTree = "<group>"; };
+		2037 /* lut_cream_peach.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_cream_peach.png; sourceTree = "<group>"; };
+		2038 /* lut_forest_olive.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = lut_forest_olive.png; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -109,6 +137,7 @@
 				2002 /* CompositionModels.swift */,
 				2003 /* RetouchModels.swift */,
 				2004 /* VideoRetouchModels.swift */,
+				2025 /* FilterCatalog.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -119,6 +148,7 @@
 				2005 /* MetalRenderer.swift */,
 				2006 /* MetalView.swift */,
 				2007 /* Shaders.metal */,
+				2027 /* LUTProcessor.swift */,
 			);
 			path = Render;
 			sourceTree = "<group>";
@@ -131,6 +161,7 @@
 				2010 /* MotionManager.swift */,
 				2011 /* VideoPlayerService.swift */,
 				2024 /* RealtimeCompositionEngine.swift */,
+				2026 /* HapticEngine.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -145,6 +176,7 @@
 				2016 /* RetouchView.swift */,
 				2017 /* SettingsView.swift */,
 				2018 /* VideoRetouchView.swift */,
+				2028 /* ZoomDialControl.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -173,6 +205,16 @@
 				2021 /* lut_film_warm_01.png */,
 				2022 /* lut_identity.png */,
 				2023 /* lut_mono_contrast_04.png */,
+				2029 /* lut_fuji_nc.png */,
+				2030 /* lut_fuji_cc.png */,
+				2031 /* lut_ccd_cool.png */,
+				2032 /* lut_ricoh_gr.png */,
+				2033 /* lut_blue_hour.png */,
+				2034 /* lut_maillard.png */,
+				2035 /* lut_hk_neon.png */,
+				2036 /* lut_japanese_air.png */,
+				2037 /* lut_cream_peach.png */,
+				2038 /* lut_forest_olive.png */,
 			);
 			path = luts;
 			sourceTree = "<group>";
@@ -240,6 +282,16 @@
 				1021 /* lut_film_warm_01.png in Resources */,
 				1022 /* lut_identity.png in Resources */,
 				1023 /* lut_mono_contrast_04.png in Resources */,
+				1029 /* lut_fuji_nc.png in Resources */,
+				1030 /* lut_fuji_cc.png in Resources */,
+				1031 /* lut_ccd_cool.png in Resources */,
+				1032 /* lut_ricoh_gr.png in Resources */,
+				1033 /* lut_blue_hour.png in Resources */,
+				1034 /* lut_maillard.png in Resources */,
+				1035 /* lut_hk_neon.png in Resources */,
+				1036 /* lut_japanese_air.png in Resources */,
+				1037 /* lut_cream_peach.png in Resources */,
+				1038 /* lut_forest_olive.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -269,6 +321,10 @@
 				1017 /* SettingsView.swift in Sources */,
 				1018 /* VideoRetouchView.swift in Sources */,
 				1024 /* RealtimeCompositionEngine.swift in Sources */,
+				1025 /* FilterCatalog.swift in Sources */,
+				1026 /* HapticEngine.swift in Sources */,
+				1027 /* LUTProcessor.swift in Sources */,
+				1028 /* ZoomDialControl.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -324,7 +380,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.0.0;
+				CURRENT_PROJECT_VERSION = 3.0.0;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AestheticLens/Info.plist;
@@ -332,7 +388,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.0.0;
+				MARKETING_VERSION = 3.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.aestheticlens.ai;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -345,7 +401,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.0.0;
+				CURRENT_PROJECT_VERSION = 3.0.0;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AestheticLens/Info.plist;
@@ -353,7 +409,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.0.0;
+				MARKETING_VERSION = 3.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.aestheticlens.ai;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

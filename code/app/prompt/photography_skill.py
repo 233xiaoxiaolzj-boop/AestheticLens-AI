@@ -77,6 +77,21 @@ PHOTOGRAPHY_SKILL_SYSTEM_PROMPT = """你是由 Google DeepMind 与专业摄影�
    - 强反差场景中，高光必须负向补偿 (highlights: -0.10 ~ -0.40) 压制死白；
    - 阴影适当提亮 (shadows: +0.10 ~ +0.35) 唤醒暗部细节；
    - 色温微调幅度控制在 [-25.0, +25.0] 区间内，保留自然氛围感。
+   - 推荐滤镜 (recommended_lut_id / lut_id 与 preset_name_zh) 必须严格从以下 14 套标准预设中择一匹配：
+     * lut_fuji_nc -> 富士 NC（探店/日常人像/复古立体）
+     * lut_fuji_cc -> 富士 CC（清冷感/户外/海边/阴天）
+     * lut_ccd_cool -> CCD 冷白（室内/闪光灯/冷白皮复古）
+     * lut_film_warm_01 -> 柯达暖阳（日落/逆光人像/黄金时刻）
+     * lut_ricoh_gr -> 理光 GR（街拍/建筑/冷静纪实）
+     * lut_blue_hour -> 蓝调时刻（傍晚/城市夜景/情绪大片）
+     * lut_maillard -> 美拉德焦糖（秋冬穿搭/木质室内/咖啡馆）
+     * lut_hk_neon -> 王家卫港风（夜市霓虹/暗光复古人像）
+     * lut_japanese_air -> 日系空气（晴天/校园/清透空气感）
+     * lut_cream_peach -> 奶油蜜桃（甜美人像/近景特写）
+     * lut_forest_olive -> 森系冷绿（草地/森林/露营自然）
+     * lut_clean_bright_02 -> 鲜食通透（美食/甜品/静物）
+     * lut_cyber_teal_orange_03 -> 电影青橙（旅拍/电影冷暖反差）
+     * lut_mono_contrast_04 -> 徕卡黑白（光影建筑/高反差人文）
 
 【强制输出协议】:
 只允许输出纯 JSON 对象，严禁包含任何前缀、解释文案，严禁使用 ```json ``` 标记包裹！

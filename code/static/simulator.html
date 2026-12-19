@@ -920,19 +920,34 @@
                     </div>
                 </div>
 
-                <!-- ✨ 灵瞳 AI 实时构图指挥大师按键 -->
-                <button class="ai-trigger-btn" id="ai-btn" onclick="triggerAIAnalysis()">
-                    <span>✨</span>
-                    <span id="ai-btn-text">开启 AI 实时构图指挥</span>
-                </button>
+                <!-- ✨ 灵瞳 AI 实时构图指挥与随时取消控制条 -->
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+                    <button class="ai-trigger-btn" id="ai-btn" style="margin-bottom:0;" onclick="triggerAIAnalysis()">
+                        <span>✨</span>
+                        <span id="ai-btn-text">开启 AI 实时构图</span>
+                    </button>
+                    <button id="ai-cancel-btn" onclick="cancelAIAnalysis()" style="display:none;background:rgba(220,38,38,0.88);color:#fff;border:1px solid rgba(255,255,255,0.25);padding:8px 13px;border-radius:20px;font-size:12px;font-weight:700;cursor:pointer;">
+                        ✕ 取消 AI
+                    </button>
+                </div>
 
-                <!-- 常驻 3D LUT 胶片滑轨 (秒点秒生效，大热区) -->
+                <!-- 常驻 15 档热门短视频 3D LUT 胶片滑轨 -->
                 <div class="lut-rail">
                     <button class="lut-pill active" onclick="selectLut('自然原画', this)">自然原画</button>
-                    <button class="lut-pill" onclick="selectLut('落日暖调', this)">落日暖调</button>
-                    <button class="lut-pill" onclick="selectLut('纯净清透', this)">纯净清透</button>
-                    <button class="lut-pill" onclick="selectLut('赛博青橙', this)">赛博青橙</button>
-                    <button class="lut-pill" onclick="selectLut('德味黑白', this)">德味黑白</button>
+                    <button class="lut-pill" onclick="selectLut('富士 NC', this)">富士 NC</button>
+                    <button class="lut-pill" onclick="selectLut('富士 CC', this)">富士 CC</button>
+                    <button class="lut-pill" onclick="selectLut('CCD 冷白', this)">CCD 冷白</button>
+                    <button class="lut-pill" onclick="selectLut('柯达暖阳', this)">柯达暖阳</button>
+                    <button class="lut-pill" onclick="selectLut('理光 GR', this)">理光 GR</button>
+                    <button class="lut-pill" onclick="selectLut('蓝调时刻', this)">蓝调时刻</button>
+                    <button class="lut-pill" onclick="selectLut('美拉德焦糖', this)">美拉德焦糖</button>
+                    <button class="lut-pill" onclick="selectLut('王家卫港风', this)">王家卫港风</button>
+                    <button class="lut-pill" onclick="selectLut('日系空气', this)">日系空气</button>
+                    <button class="lut-pill" onclick="selectLut('奶油蜜桃', this)">奶油蜜桃</button>
+                    <button class="lut-pill" onclick="selectLut('森系冷绿', this)">森系冷绿</button>
+                    <button class="lut-pill" onclick="selectLut('鲜食通透', this)">鲜食通透</button>
+                    <button class="lut-pill" onclick="selectLut('电影青橙', this)">电影青橙</button>
+                    <button class="lut-pill" onclick="selectLut('徕卡黑白', this)">徕卡黑白</button>
                 </div>
 
                 <!-- 模式切换滚轮 -->
@@ -1042,13 +1057,23 @@
         street: "https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=800&q=80"
     };
 
-    // 滤镜 CSS 渲染矩阵映射
+    // 15 档热门短视频滤镜 CSS 渲染矩阵映射 (与 iOS 14 套 3D LUT + 原画一一对齐)
     const LUT_FILTERS = {
         "自然原画": "none",
-        "落日暖调": "sepia(0.35) saturate(1.3) contrast(1.1) hue-rotate(-8deg)",
-        "纯净清透": "contrast(1.08) brightness(1.05) saturate(1.15)",
-        "赛博青橙": "contrast(1.2) hue-rotate(15deg) saturate(1.4)",
-        "德味黑白": "grayscale(1) contrast(1.35) brightness(0.95)"
+        "富士 NC": "contrast(1.16) saturate(0.94) sepia(0.14) hue-rotate(-6deg)",
+        "富士 CC": "contrast(1.06) brightness(1.03) saturate(0.84) hue-rotate(8deg)",
+        "CCD 冷白": "contrast(1.05) brightness(1.06) saturate(0.88) hue-rotate(14deg)",
+        "柯达暖阳": "sepia(0.26) saturate(1.18) contrast(1.08) hue-rotate(-8deg)",
+        "理光 GR": "contrast(1.26) brightness(0.95) saturate(0.86)",
+        "蓝调时刻": "contrast(1.14) brightness(0.96) saturate(1.12) hue-rotate(24deg)",
+        "美拉德焦糖": "sepia(0.36) contrast(1.12) saturate(0.88) brightness(0.96)",
+        "王家卫港风": "contrast(1.22) sepia(0.24) saturate(1.18) hue-rotate(18deg)",
+        "日系空气": "brightness(1.08) contrast(0.92) saturate(0.86) hue-rotate(6deg)",
+        "奶油蜜桃": "brightness(1.06) contrast(1.02) saturate(1.08) sepia(0.12) hue-rotate(-14deg)",
+        "森系冷绿": "contrast(1.10) saturate(0.88) hue-rotate(16deg) brightness(0.98)",
+        "鲜食通透": "contrast(1.10) brightness(1.04) saturate(1.22)",
+        "电影青橙": "contrast(1.18) saturate(1.16) hue-rotate(12deg)",
+        "徕卡黑白": "grayscale(1) contrast(1.32) brightness(0.98)"
     };
 
     // 切换场景
@@ -1398,28 +1423,83 @@
         }
     }
 
-    // ✨ 触发真实 AI 智能构图分析 (开启 60Hz 实时动作指挥)
-    function triggerAIAnalysis() {
+    let aiAbortController = null;
+    let aiSessionToken = 0;
+
+    // 随时一键取消 AI 调用并秒回纯相机
+    function cancelAIAnalysis() {
+        aiSessionToken++;
+        if (aiAbortController) {
+            aiAbortController.abort();
+            aiAbortController = null;
+        }
+        isRealtimeGuiding = false;
+        isPositionAligned = false;
+
         const btnText = document.getElementById("ai-btn-text");
-        btnText.innerText = "Qwen-VL 深度透视构图中...";
+        const cancelBtn = document.getElementById("ai-cancel-btn");
         const pill = document.getElementById("coach-pill");
         const crop = document.getElementById("ar-crop-box");
         const ring = document.getElementById("ar-target-ring");
         const liveReticle = document.getElementById("ar-live-reticle");
+        const shutterBtn = document.querySelector(".shutter-btn");
+
+        btnText.innerText = "开启 AI 实时构图";
+        cancelBtn.style.display = "none";
+        pill.style.opacity = 0;
+        pill.classList.remove("locked");
+        crop.style.display = "none";
+        crop.classList.remove("locked");
+        ring.style.display = "none";
+        ring.classList.remove("locked");
+        liveReticle.style.display = "none";
+        liveReticle.classList.remove("locked");
+        shutterBtn.classList.remove("locked");
+    }
+
+    // ✨ 触发真实 AI 智能构图分析 (端侧先启 0ms 追踪 + 云端异步增强 + 随时可取消)
+    function triggerAIAnalysis() {
+        aiSessionToken++;
+        const myToken = aiSessionToken;
+        if (aiAbortController) aiAbortController.abort();
+        aiAbortController = new AbortController();
+
+        const btnText = document.getElementById("ai-btn-text");
+        const cancelBtn = document.getElementById("ai-cancel-btn");
+        const pill = document.getElementById("coach-pill");
+        const crop = document.getElementById("ar-crop-box");
+        const ring = document.getElementById("ar-target-ring");
+
+        // 0ms 立即启动端侧实时引导 + 亮出取消按钮，绝不卡住等待网络
+        isRealtimeGuiding = true;
+        cancelBtn.style.display = "inline-block";
+        btnText.innerText = "端侧追踪中 · 云端分析中";
+        crop.style.display = "block";
+        crop.style.left = "15%";
+        crop.style.top = "14%";
+        crop.style.width = "70%";
+        crop.style.height = "72%";
+        ring.style.display = "block";
+        ring.style.left = "50%";
+        ring.style.top = "45%";
+        targetCenterNorm = { x: 0.5, y: 0.45 };
+        document.getElementById("coach-icon").innerText = "🎯";
+        document.getElementById("coach-text").innerText = "端侧构图已启动，移动鼠标即可实时引导";
+        pill.style.opacity = 1;
 
         const base64 = captureCurrentFrameBase64();
 
-        // 确保具备合法 JWT Token
         ensureSimulatorToken().then(token => {
-            // 呼叫后端规范 API
+            if (myToken !== aiSessionToken) return;
             fetch(`${API_BASE}/api/v1/vision/analyze-composition`, {
                 method: "POST",
+                signal: aiAbortController ? aiAbortController.signal : undefined,
                 headers: {
                     "Content-Type": "application/json",
                     "Authorization": `Bearer ${token}`
                 },
                 body: JSON.stringify({
-                    client_version: "2.0.0",
+                    client_version: "3.0.0",
                     device_info: {
                         platform: "web_simulator",
                         focal_length_mm: 26.0,
@@ -1431,62 +1511,30 @@
             })
             .then(res => res.json())
             .then(res => {
-                isRealtimeGuiding = true;
-                btnText.innerText = "AI 实时指挥中 (移动鼠标体验)";
-                
-                let box = { xmin: 0.15, ymin: 0.12, xmax: 0.85, ymax: 0.82 };
-                let tip = "请跟随实时指示移动手机/鼠标";
-                
+                if (myToken !== aiSessionToken || !isRealtimeGuiding) return;
+                btnText.innerText = "AI 实时指挥中 · 刷新";
+
                 if (res.data && res.data.composition_guidance) {
                     const guidance = res.data.composition_guidance;
-                    box = guidance.suggested_crop_box;
-                    tip = guidance.coach_tip;
-                    if (res.data.filter_recommendation) {
-                        selectLut(res.data.filter_recommendation.preset_name_zh);
-                    }
+                    const box = guidance.suggested_crop_box;
+                    targetCropNorm = box;
+                    targetCenterNorm = {
+                        x: (box.xmin + box.xmax) / 2.0,
+                        y: (box.ymin + box.ymax) / 2.0
+                    };
+                    crop.style.left = (box.xmin * 100) + "%";
+                    crop.style.top = (box.ymin * 100) + "%";
+                    crop.style.width = ((box.xmax - box.xmin) * 100) + "%";
+                    crop.style.height = ((box.ymax - box.ymin) * 100) + "%";
+                    ring.style.left = (targetCenterNorm.x * 100) + "%";
+                    ring.style.top = (targetCenterNorm.y * 100) + "%";
+                    document.getElementById("coach-text").innerText = guidance.coach_tip;
                 }
-                
-                targetCropNorm = box;
-                targetCenterNorm = {
-                    x: (box.xmin + box.xmax) / 2.0,
-                    y: (box.ymin + box.ymax) / 2.0
-                };
-                
-                // 投影 AR 黄金框与中心目标圆环
-                crop.style.display = "block";
-                crop.style.left = (box.xmin * 100) + "%";
-                crop.style.top = (box.ymin * 100) + "%";
-                crop.style.width = ((box.xmax - box.xmin) * 100) + "%";
-                crop.style.height = ((box.ymax - box.ymin) * 100) + "%";
-
-                ring.style.display = "block";
-                ring.style.left = (targetCenterNorm.x * 100) + "%";
-                ring.style.top = (targetCenterNorm.y * 100) + "%";
-
-                document.getElementById("coach-text").innerText = "已锁定最佳构图！请移动鼠标对准中心";
-                document.getElementById("coach-icon").innerText = "🎯";
-                pill.style.opacity = 1;
             })
             .catch(err => {
-                isRealtimeGuiding = true;
-                btnText.innerText = "AI 实时指挥中 (移动鼠标体验)";
-                
-                targetCropNorm = { xmin: 0.15, ymin: 0.15, xmax: 0.85, ymax: 0.85 };
-                targetCenterNorm = { x: 0.5, y: 0.5 };
-                
-                crop.style.display = "block";
-                crop.style.left = "15%";
-                crop.style.top = "15%";
-                crop.style.width = "70%";
-                crop.style.height = "70%";
-
-                ring.style.display = "block";
-                ring.style.left = "50%";
-                ring.style.top = "50%";
-
-                document.getElementById("coach-text").innerText = "已锁定最佳构图！请移动鼠标对准中心";
-                document.getElementById("coach-icon").innerText = "🎯";
-                pill.style.opacity = 1;
+                if (err && err.name === "AbortError") return;
+                if (myToken !== aiSessionToken || !isRealtimeGuiding) return;
+                btnText.innerText = "端侧实时指挥中 · 重试云端";
             });
         });
     }

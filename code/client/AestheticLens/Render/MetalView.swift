@@ -1,13 +1,15 @@
 import SwiftUI
 import MetalKit
 
-/// SwiftUI 与 Metal MTKView 的桥接容器
+/// SwiftUI 与 Metal MTKView 的常驻零闪烁桥接容器
+/// 常驻存活不反复销毁重建；自然原画时自动暂停 GPU 绘制节省功耗，切换滤镜 0ms 无缝唤醒。
 public struct MetalView: UIViewRepresentable {
-    @ObservedObject var cameraManager = CameraManager.shared
-    var activePreset: String = "自然原画"
+    public var activePreset: FilterPreset
+    public var intensity: Float
     
-    public init(activePreset: String = "自然原画") {
+    public init(activePreset: FilterPreset, intensity: Float) {
         self.activePreset = activePreset
+        self.intensity = intensity
     }
     
     public class Coordinator {
@@ -28,18 +30,29 @@ public struct MetalView: UIViewRepresentable {
         mtkView.delegate = renderer
         mtkView.framebufferOnly = true
         mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.preferredFramesPerSecond = 60 // 锁定 60fps 满帧
+        mtkView.preferredFramesPerSecond = 60
+        mtkView.isOpaque = false
+        mtkView.backgroundColor = .clear
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         
-        // 绑定相机帧输出至渲染器
-        cameraManager.onFrameCaptured = { [weak renderer] sampleBuffer in
+        CameraManager.shared.onFrameCaptured = { [weak renderer] sampleBuffer in
             renderer?.updateFrame(sampleBuffer)
         }
         
-        renderer.applyPreset(activePreset)
+        renderer.applyPreset(activePreset, intensity: intensity)
+        mtkView.isPaused = activePreset.isOriginal
+        mtkView.isHidden = activePreset.isOriginal
         return mtkView
     }
     
     public func updateUIView(_ uiView: MTKView, context: Context) {
-        context.coordinator.renderer.applyPreset(activePreset)
+        let isOriginal = activePreset.isOriginal
+        context.coordinator.renderer.applyPreset(activePreset, intensity: intensity)
+        if uiView.isPaused != isOriginal {
+            uiView.isPaused = isOriginal
+        }
+        if uiView.isHidden != isOriginal {
+            uiView.isHidden = isOriginal
+        }
     }
 }

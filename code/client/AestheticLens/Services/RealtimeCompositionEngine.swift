@@ -1,273 +1,412 @@
 import Foundation
 import SwiftUI
+import Vision
 import CoreMotion
+import CoreVideo
+import QuartzCore
 import Combine
 
 /// 实时构图引导状态枚举
 public enum RealtimeGuidanceState: Equatable {
-    case inactive       // 未启用实时引导
-    case analyzing      // 正在深度透视与寻找最佳黄金构图
-    case tracking       // 正在 60Hz 实时指挥用户移动镜头
-    case aligned        // ✨ 完美就位！已移动到最佳构图位置！
+    case inactive       // 未启用 AI 构图
+    case tracking       // 端侧 Vision 实时识别主体 + 陀螺仪同步指挥中
+    case aligned        // 主体落入黄金位置 + 机身水平，已移动到最佳构图位置
 }
 
-/// 空间机位实时动作指令
-public enum RealtimeMotionDirection: String, Equatable {
-    case moveLeft = "向左平移 ◂◂"
-    case moveRight = "向右平移 ▸▸"
-    case moveCloser = "向前推进 ▲"
-    case moveFurther = "后退少许 ▼"
-    case tiltUp = "镜头上抬 ▴"
-    case tiltDown = "压低机位 ▾"
-    case levelHorizon = "水平校正 ⚖️"
-    case perfect = "✨ 已移动到最佳构图位置！"
+/// 云端高阶美学顾问异步状态 (完全非阻塞，绝不卡死预览与快门)
+public enum CloudAdvisorStatus: Equatable {
+    case idle
+    case analyzing      // 后台静默连线云端大模型中，可随时取消
+    case ready          // 云端美学点评与推荐滤镜已送达
+    case fallbackLocal  // 弱网/超时，端侧视觉引擎持续独立运行
 }
 
-/// 灵瞳 AI 实时构图指挥引擎 (借鉴三星 Shot Suggestion 与谷歌 Guided Frame 双闭环端云协同架构)
+/// 灵瞳 AI 实时构图指挥引擎 (v3.0：端侧 Vision 真主体识别 + CoreMotion 水平融合 + 云端异步增强 + 随时一键取消)
 public final class RealtimeCompositionEngine: ObservableObject {
     public static let shared = RealtimeCompositionEngine()
     
-    // MARK: - 实时发布给 HUD 呈现层的响应式属性
+    // MARK: - 实时 HUD 状态
     @Published public var state: RealtimeGuidanceState = .inactive
-    @Published public var currentDirection: RealtimeMotionDirection = .perfect
+    @Published public var cloudStatus: CloudAdvisorStatus = .idle
     @Published public var currentTip: String = ""
-    @Published public var alignmentProgress: Double = 0.0 // 0.0 ~ 1.0 对齐进度环
-    
-    // 目标黄金构图几何参数 (归一化 0.0 ~ 1.0)
-    @Published public var targetCropBox: CropBox = CropBox(ymin: 0.15, xmin: 0.12, ymax: 0.85, xmax: 0.88)
-    @Published public var targetCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
-    @Published public var targetPitch: Double = 0.0
-    
-    // 实时机位准星位置 (随手机姿态与运动 60Hz 动态移动)
-    @Published public var liveCrosshair: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @Published public var cloudCoachNote: String? = nil
+    @Published public var recommendedFilterPreset: FilterPreset? = nil
+    @Published public var alignmentProgress: Double = 0.0
     @Published public var isAligned: Bool = false
     
-    // MARK: - 底层传感器与依赖
+    // 识别到的真实主体信息 (UIKit 归一化坐标: 左上为 (0,0), 右下为 (1,1))
+    @Published public var subjectBox: CGRect? = nil
+    @Published public var subjectLabel: String = "主体"
+    @Published public var liveSubjectCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    
+    // 动态黄金构图目标 (归一化坐标)
+    @Published public var targetCropBox: CropBox = CropBox(ymin: 0.14, xmin: 0.14, ymax: 0.86, xmax: 0.86)
+    @Published public var targetAnchor: CGPoint = CGPoint(x: 0.5, y: 0.42)
+    
+    // MARK: - 底层与线程控制
+    private let visionQueue = DispatchQueue(label: "ai.aestheticlens.vision.tracker", qos: .userInitiated)
     private let motionManager = MotionManager.shared
     private let apiClient = APIClient.shared
-    private var cancellables = Set<AnyCancellable>()
     
-    // 连续稳定帧计数与触感反馈防抖
-    private var alignedFrameCount: Int = 0
+    // 每次开启/取消递增的会话令牌，保证已取消的旧回调绝对不会复活界面
+    private var activeSessionID: UUID = UUID()
+    
+    // Vision 节流与平滑状态
+    private let processingLock = NSLock()
+    private var isProcessingVisionFrame: Bool = false
+    private var lastVisionTimestamp: CFTimeInterval = 0
+    private let visionMinInterval: CFTimeInterval = 0.085 // ~12Hz 端侧实时追踪，流畅且极低发热
+    
+    private var smoothedSubjectCenter: CGPoint? = nil
+    private var smoothedSubjectSize: CGSize? = nil
+    private var alignedStableFrames: Int = 0
     private var hasTriggeredLockHaptic: Bool = false
-    private var lastAnalysisTimestamp: Date = .distantPast
+    private var cloudSuggestedAnchor: CGPoint? = nil
     
-    // 动态空间位姿积分与偏移平滑
-    private var smoothedOffsetX: Double = 0.0
-    private var smoothedOffsetY: Double = 0.0
-    private var smoothedPitchDelta: Double = 0.0
+    private init() {}
     
-    // 容差带配置 (达到最佳构图的判定门限)
-    private let centerTolerance: Double = 0.045      // 中心对准容差 (4.5%)
-    private let angleTolerance: Double = 2.0         // 俯仰角度容差 (2.0°)
-    private let rollTolerance: Double = 1.5          // 水平翻滚容差 (1.5°)
-    
-    public init() {
-        setupMotionObserver()
+    // MARK: - 开启 AI 实时构图 (0ms 启动端侧 Vision + 异步非阻塞连线云端)
+    public func startRealtimeGuidance(cameraManager: CameraManager = .shared) {
+        // 先彻底取消上一次残留任务
+        apiClient.cancelCompositionRequest()
+        
+        let newSession = UUID()
+        activeSessionID = newSession
+        
+        smoothedSubjectCenter = nil
+        smoothedSubjectSize = nil
+        alignedStableFrames = 0
+        hasTriggeredLockHaptic = false
+        cloudSuggestedAnchor = nil
+        
+        DispatchQueue.main.async {
+            self.state = .tracking
+            self.isAligned = false
+            self.alignmentProgress = 0.15
+            self.subjectBox = nil
+            self.cloudCoachNote = nil
+            self.recommendedFilterPreset = nil
+            self.currentTip = "正在识别画面主体，请对准拍摄对象..."
+            self.targetCropBox = CropBox(ymin: 0.14, xmin: 0.14, ymax: 0.86, xmax: 0.86)
+            self.targetAnchor = CGPoint(x: 0.5, y: 0.42)
+        }
+        
+        // 1. 立即挂载端侧 Apple Vision 帧回调 (0 延迟实时看见画面里的主体)
+        cameraManager.onVisionPixelBuffer = { [weak self] pixelBuffer in
+            self?.enqueueVisionFrame(pixelBuffer, sessionID: newSession)
+        }
+        
+        // 2. 后台异步抓一帧轻量化 640px 视频帧发给云端大模型 (绝不调 takePhoto，绝不阻塞预览)
+        requestCloudAdvisor(cameraManager: cameraManager, sessionID: newSession)
     }
     
-    // MARK: - 监听 60Hz 设备姿态，实时解算镜头移动与指挥逻辑
-    private func setupMotionObserver() {
-        motionManager.$pitchDegrees
-            .combineLatest(motionManager.$rollDegrees, motionManager.$isLevel)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] pitch, roll, isLevel in
-                guard let self = self, self.state == .tracking || self.state == .aligned else { return }
-                self.processLiveMotionUpdate(currentPitch: pitch, currentRoll: roll)
-            }
-            .store(in: &cancellables)
+    /// 仅刷新一次云端美学建议 (不影响端侧实时追踪)
+    public func refreshCloudAdvisor(cameraManager: CameraManager = .shared) {
+        guard state != .inactive else { return }
+        requestCloudAdvisor(cameraManager: cameraManager, sessionID: activeSessionID)
     }
     
-    // MARK: - 开启 / 关闭 AI 实时构图指挥模式
-    public func toggleRealtimeMode(cameraManager: CameraManager) {
-        if state == .inactive {
-            startRealtimeGuidance(cameraManager: cameraManager)
-        } else {
-            stopRealtimeGuidance()
+    /// 随时一键取消 AI 调用并彻底关闭构图引导，0ms 恢复正常纯相机
+    public func cancelAndClose(cameraManager: CameraManager = .shared) {
+        activeSessionID = UUID()
+        apiClient.cancelCompositionRequest()
+        cameraManager.onVisionPixelBuffer = nil
+        
+        smoothedSubjectCenter = nil
+        smoothedSubjectSize = nil
+        alignedStableFrames = 0
+        hasTriggeredLockHaptic = false
+        cloudSuggestedAnchor = nil
+        
+        DispatchQueue.main.async {
+            self.state = .inactive
+            self.cloudStatus = .idle
+            self.isAligned = false
+            self.currentTip = ""
+            self.cloudCoachNote = nil
+            self.recommendedFilterPreset = nil
+            self.subjectBox = nil
+            self.alignmentProgress = 0.0
         }
     }
     
-    public func startRealtimeGuidance(cameraManager: CameraManager) {
-        state = .analyzing
-        currentTip = "灵瞳 AI 正在透视场景，锁定最佳黄金构图..."
-        alignmentProgress = 0.2
-        hasTriggeredLockHaptic = false
-        alignedFrameCount = 0
-        
-        // 抓取当前取景帧进行首帧审美分析
-        fetchOptimalComposition(cameraManager: cameraManager)
-    }
-    
-    public func stopRealtimeGuidance() {
-        state = .inactive
-        isAligned = false
-        currentTip = ""
-        alignmentProgress = 0.0
-        hasTriggeredLockHaptic = false
-    }
-    
-    // MARK: - 提取取景帧并向云端/本地美学中台请求最佳构图目标
-    public func fetchOptimalComposition(cameraManager: CameraManager) {
-        guard state != .inactive else { return }
-        lastAnalysisTimestamp = Date()
-        
-        var hasDispatched = false
-        let analyzeClosure: (UIImage?) -> Void = { [weak self] capturedFrame in
-            guard let self = self, !hasDispatched else { return }
-            hasDispatched = true
-            
-            var payloadBase64 = "dGVzdF9iYXNlNjQ="
-            if let frame = capturedFrame {
-                let maxSide: CGFloat = 720.0
-                let scale = min(maxSide / max(frame.size.width, frame.size.height), 1.0)
-                let targetSize = CGSize(width: max(frame.size.width * scale, 100), height: max(frame.size.height * scale, 100))
-                let renderer = UIGraphicsImageRenderer(size: targetSize)
-                let resized = renderer.image { _ in
-                    frame.draw(in: CGRect(origin: .zero, size: targetSize))
-                }
-                if let data = resized.jpegData(compressionQuality: 0.6) {
-                    payloadBase64 = data.base64EncodedString()
-                }
+    /// 仅取消正在转圈的云端请求，保留端侧实时构图继续工作
+    public func cancelCloudRequestOnly() {
+        apiClient.cancelCompositionRequest()
+        DispatchQueue.main.async {
+            if self.cloudStatus == .analyzing {
+                self.cloudStatus = .fallbackLocal
             }
+        }
+    }
+    
+    // MARK: - 后台非阻塞云端 Qwen-VL 美学顾问
+    private func requestCloudAdvisor(cameraManager: CameraManager, sessionID: UUID) {
+        DispatchQueue.main.async {
+            guard self.activeSessionID == sessionID, self.state != .inactive else { return }
+            self.cloudStatus = .analyzing
+        }
+        
+        cameraManager.capturePreviewSnapshotForAI(maxSide: 640.0) { [weak self] jpegData in
+            guard let self = self, self.activeSessionID == sessionID, self.state != .inactive else { return }
+            
+            let payloadBase64 = jpegData?.base64EncodedString() ?? "dGVzdF9iYXNlNjQ="
+            let pitch = self.motionManager.pitchDegrees
+            let roll = self.motionManager.rollDegrees
             
             self.apiClient.fetchCompositionGuidance(
-                pitch: self.motionManager.pitchDegrees,
-                roll: self.motionManager.rollDegrees,
+                pitch: pitch,
+                roll: roll,
                 imageBase64: payloadBase64
             ) { [weak self] result in
                 guard let self = self else { return }
                 DispatchQueue.main.async {
+                    // 二次校验会话代数：如果用户已经点过取消，彻底丢弃结果，绝不复活
+                    guard self.activeSessionID == sessionID, self.state != .inactive else { return }
+                    
                     switch result {
                     case .success(let data):
                         let guidance = data.compositionGuidance
                         self.targetCropBox = guidance.suggestedCropBox
-                        self.targetCenter = CGPoint(
-                            x: (guidance.suggestedCropBox.xmin + guidance.suggestedCropBox.xmax) / 2.0,
-                            y: (guidance.suggestedCropBox.ymin + guidance.suggestedCropBox.ymax) / 2.0
-                        )
-                        self.targetPitch = self.motionManager.pitchDegrees + (guidance.targetPitchAdjustmentDeg ?? 0.0)
-                        self.state = .tracking
-                        self.currentTip = "已锁定最佳构图！请跟随实时指示移动手机"
-                    case .failure:
-                        // 本地黄金对称/三分法保底
-                        self.targetCropBox = CropBox(ymin: 0.15, xmin: 0.15, ymax: 0.85, xmax: 0.85)
-                        self.targetCenter = CGPoint(x: 0.5, y: 0.5)
-                        self.targetPitch = 0.0
-                        self.state = .tracking
-                        self.currentTip = "已开启智能构图，请跟随实时指示移动手机"
+                        let anchorX = max(0.30, min(0.70, (guidance.suggestedCropBox.xmin + guidance.suggestedCropBox.xmax) / 2.0))
+                        let anchorY = max(0.30, min(0.62, (guidance.suggestedCropBox.ymin + guidance.suggestedCropBox.ymax) / 2.0))
+                        self.cloudSuggestedAnchor = CGPoint(x: anchorX, y: anchorY)
+                        self.targetAnchor = CGPoint(x: anchorX, y: anchorY)
+                        self.cloudCoachNote = "\(data.sceneAnalysis.sceneLabelZh) · \(guidance.coachTip)"
+                        
+                        // 根据云端推荐解析出标准滤镜，交给用户一键采纳而不是强行切走
+                        let preset = FilterCatalog.resolve(idOrName: data.filterRecommendation.recommendedLutId)
+                        let resolved = preset.isOriginal
+                            ? FilterCatalog.resolve(idOrName: data.filterRecommendation.presetNameZh)
+                            : preset
+                        if !resolved.isOriginal {
+                            self.recommendedFilterPreset = resolved
+                        }
+                        self.cloudStatus = .ready
+                        
+                    case .failure(let error):
+                        if (error as? URLError)?.code == .cancelled {
+                            self.cloudStatus = .idle
+                        } else {
+                            // 弱网或超时：云端退居幕后，端侧 Vision 继续毫无卡顿地实时指挥
+                            self.cloudStatus = .fallbackLocal
+                        }
                     }
                 }
             }
-        }
-        
-        cameraManager.takePhoto { frame in
-            analyzeClosure(frame)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            analyzeClosure(nil)
         }
     }
     
-    // MARK: - 60Hz 核心数学计算：计算位姿偏差、生成实时指挥动作并检测是否对准
-    private func processLiveMotionUpdate(currentPitch: Double, currentRoll: Double) {
-        // 1. 俯仰差值与翻滚差值
-        let deltaPitch = targetPitch - currentPitch
-        let deltaRoll = 0.0 - currentRoll // 期望水平为 0°
+    // MARK: - 端侧 Apple Vision 12Hz 实时主体追踪与动作同步指挥
+    private func enqueueVisionFrame(_ pixelBuffer: CVPixelBuffer, sessionID: UUID) {
+        let now = CACurrentMediaTime()
+        processingLock.lock()
+        if isProcessingVisionFrame || (now - lastVisionTimestamp) < visionMinInterval {
+            processingLock.unlock()
+            return
+        }
+        isProcessingVisionFrame = true
+        lastVisionTimestamp = now
+        processingLock.unlock()
         
-        // 2. 空间游标位置计算 (结合俯仰角与翻滚角模拟镜头光轴投影，带来毫秒级体感反馈)
-        // 俯仰 1 度对应垂直偏移约 0.02 归一化坐标，水平翻滚对应横向微移
-        let rawOffsetX = (deltaRoll / 15.0).clamped(to: -0.35...0.35)
-        let rawOffsetY = (-deltaPitch / 15.0).clamped(to: -0.35...0.35)
+        visionQueue.async { [weak self] in
+            defer {
+                if let self = self {
+                    self.processingLock.lock()
+                    self.isProcessingVisionFrame = false
+                    self.processingLock.unlock()
+                }
+            }
+            guard let self = self, self.activeSessionID == sessionID else { return }
+            self.analyzePixelBufferWithVision(pixelBuffer, sessionID: sessionID)
+        }
+    }
+    
+    private func analyzePixelBufferWithVision(_ pixelBuffer: CVPixelBuffer, sessionID: UUID) {
+        // 视频连接已设为 .portrait，此处直接使用 .up 方向读取
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         
-        // 低通平滑滤波器，避免手部微颤导致准星剧烈抖动 (Alpha = 0.25)
-        smoothedOffsetX = smoothedOffsetX * 0.75 + rawOffsetX * 0.25
-        smoothedOffsetY = smoothedOffsetY * 0.75 + rawOffsetY * 0.25
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let saliencyReq = VNGenerateAttentionBasedSaliencyImageRequest()
         
-        let liveX = (targetCenter.x + smoothedOffsetX).clamped(to: 0.1...0.9)
-        let liveY = (targetCenter.y + smoothedOffsetY).clamped(to: 0.1...0.9)
-        self.liveCrosshair = CGPoint(x: liveX, y: liveY)
+        do {
+            try handler.perform([faceReq, saliencyReq])
+        } catch {
+            return
+        }
         
-        // 3. 计算与目标中心的欧式距离与各轴向误差
-        let errorX = targetCenter.x - liveX
-        let errorY = targetCenter.y - liveY
-        let absErrorPitch = abs(deltaPitch)
-        let absErrorRoll = abs(deltaRoll)
-        let totalDistance = sqrt(errorX * errorX + errorY * errorY)
+        var detectedUIKitBox: CGRect? = nil
+        var isFace = false
         
-        // 4. 计算综合对齐吻合度进度 (0% ~ 100%)
-        let progress = max(0.0, min(1.0, 1.0 - (totalDistance / 0.35 * 0.6 + (absErrorPitch / 12.0) * 0.4)))
-        self.alignmentProgress = progress
+        // 1. 优先锁定画面里最大的人脸作为视觉核心
+        if let faces = faceReq.results,
+           let mainFace = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) {
+            let b = mainFace.boundingBox
+            // Vision 坐标系左下角为原点 -> 转换为 SwiftUI/UIKit 左上角原点
+            detectedUIKitBox = CGRect(
+                x: b.origin.x,
+                y: 1.0 - b.origin.y - b.size.height,
+                width: b.size.width,
+                height: b.size.height
+            )
+            isFace = true
+        }
+        // 2. 无人脸时，自动提取神经网络注意力显著性主体 (静物、美食、建筑、宠物、风景焦点)
+        else if let saliency = saliencyReq.results?.first,
+                let salientObj = saliency.salientObjects?.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) {
+            let b = salientObj.boundingBox
+            detectedUIKitBox = CGRect(
+                x: b.origin.x,
+                y: 1.0 - b.origin.y - b.size.height,
+                width: b.size.width,
+                height: b.size.height
+            )
+            isFace = false
+        }
         
-        // 5. 判断是否进入“最佳构图就位状态”
-        let isPositionAligned = totalDistance < centerTolerance
-        let isPitchAligned = absErrorPitch < angleTolerance
-        let isRollAligned = absErrorRoll < rollTolerance
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.activeSessionID == sessionID, self.state != .inactive else { return }
+            self.updateGuidanceFromVision(box: detectedUIKitBox, isFace: isFace)
+        }
+    }
+    
+    /// 根据真实主体位置 + 大小 + 机身水平角，计算实时物理移动指令
+    private func updateGuidanceFromVision(box: CGRect?, isFace: Bool) {
+        let rollDeg = motionManager.rollDegrees
+        let absRoll = abs(rollDeg)
         
-        if isPositionAligned && isPitchAligned && isRollAligned {
-            alignedFrameCount += 1
-            if alignedFrameCount >= 3 { // 连续 3 帧稳定即可锁定
+        // 如果画面极为空旷未识别出明确主体，退回到水平与构图居中提示
+        guard let rawBox = box else {
+            self.subjectBox = nil
+            self.alignedStableFrames = 0
+            if self.isAligned {
+                self.isAligned = false
+                self.state = .tracking
+                self.hasTriggeredLockHaptic = false
+            }
+            if absRoll > 2.5 {
+                self.currentTip = rollDeg > 0 ? "向左微旋摆正地平线" : "向右微旋摆正地平线"
+                self.alignmentProgress = max(0.2, 1.0 - absRoll / 15.0)
+            } else {
+                self.currentTip = "将拍摄主体移入黄金参考框内"
+                self.alignmentProgress = 0.35
+            }
+            return
+        }
+        
+        let rawCenter = CGPoint(x: rawBox.midX, y: rawBox.midY)
+        let rawSize = rawBox.size
+        
+        // 指数移动平均 (EMA) 平滑滤波，防止主体框边缘抖动导致提示闪烁
+        let alpha: CGFloat = 0.32
+        let smoothCenter: CGPoint
+        let smoothSize: CGSize
+        if let prevC = smoothedSubjectCenter, let prevS = smoothedSubjectSize {
+            smoothCenter = CGPoint(
+                x: prevC.x * (1.0 - alpha) + rawCenter.x * alpha,
+                y: prevC.y * (1.0 - alpha) + rawCenter.y * alpha
+            )
+            smoothSize = CGSize(
+                width: prevS.width * (1.0 - alpha) + rawSize.width * alpha,
+                height: prevS.height * (1.0 - alpha) + rawSize.height * alpha
+            )
+        } else {
+            smoothCenter = rawCenter
+            smoothSize = rawSize
+        }
+        smoothedSubjectCenter = smoothCenter
+        smoothedSubjectSize = smoothSize
+        
+        self.subjectBox = CGRect(
+            x: smoothCenter.x - smoothSize.width / 2.0,
+            y: smoothCenter.y - smoothSize.height / 2.0,
+            width: smoothSize.width,
+            height: smoothSize.height
+        )
+        self.subjectLabel = isFace ? "人像主体" : "画面主体"
+        self.liveSubjectCenter = smoothCenter
+        
+        // 动态挑选最自然且最近的黄金目标锚点：
+        // 人像偏好上三分线 (y ≈ 0.35)，根据当前位置就近吸附左三分(0.36)/居中(0.50)/右三分(0.64)，不强迫大幅走动
+        let anchor: CGPoint
+        if let cloudAnchor = cloudSuggestedAnchor, !isFace {
+            anchor = cloudAnchor
+        } else if isFace {
+            let bestX: CGFloat
+            if smoothCenter.x < 0.41 {
+                bestX = 0.36
+            } else if smoothCenter.x > 0.59 {
+                bestX = 0.64
+            } else {
+                bestX = 0.50
+            }
+            anchor = CGPoint(x: bestX, y: 0.35)
+        } else {
+            let bestX: CGFloat = smoothCenter.x < 0.40 ? 0.35 : (smoothCenter.x > 0.60 ? 0.65 : 0.50)
+            let bestY: CGFloat = smoothCenter.y < 0.42 ? 0.38 : 0.50
+            anchor = CGPoint(x: bestX, y: bestY)
+        }
+        self.targetAnchor = anchor
+        
+        // 物理偏差计算 (单位: 归一化画面比例)
+        // dx > 0 表示主体在目标左边 -> 镜头需要向左移才能把主体放进目标点
+        // dy > 0 表示主体在目标上边 -> 镜头需要向上抬才能把主体往下放到目标点
+        let dx = anchor.x - smoothCenter.x
+        let dy = anchor.y - smoothCenter.y
+        let dist = hypot(dx, dy)
+        
+        // 主体大小是否合理 (人脸宽度 0.11~0.52；普通主体面积 0.05~0.68)
+        let subjectTooSmall = isFace ? (smoothSize.width < 0.11) : (smoothSize.width * smoothSize.height < 0.05)
+        let subjectTooLarge = isFace ? (smoothSize.width > 0.55) : (smoothSize.width * smoothSize.height > 0.70)
+        
+        // 计算综合吻合度 (0.0 ~ 1.0)
+        let posScore = max(0.0, 1.0 - Double(dist) / 0.38)
+        let levelScore = max(0.0, 1.0 - absRoll / 12.0)
+        let scalePenalty = (subjectTooSmall || subjectTooLarge) ? 0.22 : 0.0
+        self.alignmentProgress = max(0.05, min(1.0, posScore * 0.72 + levelScore * 0.28 - scalePenalty))
+        
+        // 就位判定阈值：中心落入 7.5% 黄金圈 + 机身歪斜 < 2.6° + 距离适中
+        let positionReady = dist < 0.075
+        let levelReady = absRoll < 2.6
+        let distanceReady = !subjectTooSmall && !subjectTooLarge
+        
+        if positionReady && levelReady && distanceReady {
+            alignedStableFrames += 1
+            if alignedStableFrames >= 3 {
                 if !isAligned {
                     self.isAligned = true
                     self.state = .aligned
-                    self.currentDirection = .perfect
-                    self.currentTip = "✨ 已移动到最佳构图位置！"
-                    
-                    // 仅在初次对准时触发一次清脆触感反馈 (对标三星 Galaxy Shot Suggestion 触感)
+                    self.currentTip = "已移动到最佳构图位置，可以直接按快门"
                     if !hasTriggeredLockHaptic {
                         hasTriggeredLockHaptic = true
-                        let generator = UINotificationFeedbackGenerator()
-                        generator.notificationOccurred(.success)
+                        HapticEngine.shared.playSuccess()
                     }
                 }
+            } else {
+                self.currentTip = "马上到位，稳住镜头..."
             }
         } else {
-            // 未对准或移动偏离，恢复实时指挥
-            alignedFrameCount = 0
+            alignedStableFrames = 0
             if isAligned {
                 self.isAligned = false
                 self.state = .tracking
                 self.hasTriggeredLockHaptic = false
             }
             
-            // 实时生成最迫切的修正指令 (优先级：水平校正 > 垂直俯仰 > 左右平移)
-            if absErrorRoll > 3.0 {
-                self.currentDirection = .levelHorizon
-                self.currentTip = deltaRoll > 0 ? "向右顺时针摆正手机 ⚖️" : "向左逆时针摆正手机 ⚖️"
-            } else if absErrorPitch > 3.0 {
-                if deltaPitch > 0 {
-                    self.currentDirection = .tiltUp
-                    self.currentTip = String(format: "▴ 镜头稍微上抬 (%.0f°)", absErrorPitch)
-                } else {
-                    self.currentDirection = .tiltDown
-                    self.currentTip = String(format: "▾ 镜头微向下压 (%.0f°)", absErrorPitch)
-                }
-            } else if abs(errorX) > 0.03 {
-                if errorX > 0 {
-                    self.currentDirection = .moveRight
-                    self.currentTip = "▸▸ 镜头向右平移"
-                } else {
-                    self.currentDirection = .moveLeft
-                    self.currentTip = "◂◂ 镜头向左平移"
-                }
-            } else if abs(errorY) > 0.03 {
-                if errorY > 0 {
-                    self.currentDirection = .tiltDown
-                    self.currentTip = "▾ 压低机位俯拍"
-                } else {
-                    self.currentDirection = .tiltUp
-                    self.currentTip = "▴ 提高机位仰拍"
-                }
+            // 按用户最容易执行的直观优先级，实时给出清晰动作方向
+            if absRoll > 3.2 {
+                self.currentTip = rollDeg > 0 ? "向左微旋摆正水平" : "向右微旋摆正水平"
+            } else if abs(dx) >= abs(dy) && abs(dx) > 0.065 {
+                self.currentTip = dx > 0 ? "◂ 镜头向左微移" : "▸ 镜头向右微移"
+            } else if abs(dy) > 0.065 {
+                self.currentTip = dy > 0 ? "▴ 镜头微向上抬" : "▾ 镜头微向下压"
+            } else if subjectTooSmall {
+                self.currentTip = "▲ 向前靠近一步或拉近焦段"
+            } else if subjectTooLarge {
+                self.currentTip = "▼ 向后退一步留出画面呼吸感"
             } else {
-                self.currentDirection = .perfect
-                self.currentTip = "接近最佳构图，请保持稳定..."
+                self.currentTip = "接近最佳位置，轻轻稳住..."
             }
         }
-    }
-}
-
-// MARK: - 辅助数学扩展
-private extension Comparable {
-    func clamped(to limits: ClosedRange<Self>) -> Self {
-        return min(max(self, limits.lowerBound), limits.upperBound)
     }
 }

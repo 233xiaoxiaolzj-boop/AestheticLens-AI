@@ -27,11 +27,10 @@ public enum ServerEnvironment: String, CaseIterable, Identifiable {
     }
 }
 
-/// 端云通信中台客户端 (支持生产 Live 与离线 Mock 双保险自由切换)
+/// 端云通信中台客户端 (v3.0 支持随时取消任意 AI 请求、防 401 死循环与全接口统一自愈)
 public final class APIClient: ObservableObject {
     public static let shared = APIClient()
     
-    // 数据源切换 (由设置页隐藏手势三击唤出)
     @Published public var currentMode: DataSourceMode = .live
     @Published public var isHealthOk: Bool = false
     @Published public var selectedEnv: ServerEnvironment = .cloudProd {
@@ -43,22 +42,92 @@ public final class APIClient: ObservableObject {
     
     private let kSavedBaseURLKey = "AestheticLens_SavedBaseURL"
     
-    // 当前服务器网关基础地址 (默认直连云端生产公网，支持本地持久化记忆)
     @Published public var baseURL: String = ServerEnvironment.cloudProd.defaultURL {
         didSet {
             UserDefaults.standard.set(baseURL, forKey: kSavedBaseURLKey)
         }
     }
     
-    // 当前缓存的匿名 JWT 令牌与设备唯一 ID
     @Published public var jwtToken: String? = nil
     public var deviceId: String = UUID().uuidString
     
+    // 独立的 URLSession，避免共享队列相互阻塞，并保存活跃任务句柄支持 0ms 随时取消
+    private let session: URLSession
+    private let taskLock = NSLock()
+    private var activeCompositionTask: URLSessionDataTask?
+    private var activeRetouchTask: URLSessionDataTask?
+    private var activeVideoTask: URLSessionDataTask?
+    private var compositionRequestGen: UInt64 = 0
+    private var retouchRequestGen: UInt64 = 0
+    private var videoRequestGen: UInt64 = 0
+    
     public init() {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 12.0
+        config.timeoutIntervalForResource = 18.0
+        self.session = URLSession(configuration: config)
+        
         if let saved = UserDefaults.standard.string(forKey: kSavedBaseURLKey), !saved.isEmpty {
             self.baseURL = saved
         }
         checkHealth()
+    }
+    
+    // MARK: - 随时取消 AI 网络请求 (绝不卡死软件，取消后绝不触发兜底复活)
+    
+    public func cancelCompositionRequest() {
+        taskLock.lock()
+        compositionRequestGen &+= 1
+        let task = activeCompositionTask
+        activeCompositionTask = nil
+        taskLock.unlock()
+        task?.cancel()
+    }
+    
+    public func cancelRetouchRequest() {
+        taskLock.lock()
+        retouchRequestGen &+= 1
+        let task = activeRetouchTask
+        activeRetouchTask = nil
+        taskLock.unlock()
+        task?.cancel()
+    }
+    
+    public func cancelVideoRequest() {
+        taskLock.lock()
+        videoRequestGen &+= 1
+        let task = activeVideoTask
+        activeVideoTask = nil
+        taskLock.unlock()
+        task?.cancel()
+    }
+    
+    public func cancelAllAIRequests() {
+        cancelCompositionRequest()
+        cancelRetouchRequest()
+        cancelVideoRequest()
+    }
+    
+    private func isCompositionGenValid(_ gen: UInt64) -> Bool {
+        taskLock.lock()
+        let valid = (gen == compositionRequestGen)
+        taskLock.unlock()
+        return valid
+    }
+    
+    private func isRetouchGenValid(_ gen: UInt64) -> Bool {
+        taskLock.lock()
+        let valid = (gen == retouchRequestGen)
+        taskLock.unlock()
+        return valid
+    }
+    
+    private func isVideoGenValid(_ gen: UInt64) -> Bool {
+        taskLock.lock()
+        let valid = (gen == videoRequestGen)
+        taskLock.unlock()
+        return valid
     }
     
     // MARK: - 网关健康检查探测
@@ -67,11 +136,10 @@ public final class APIClient: ObservableObject {
             self.isHealthOk = false
             return
         }
-        
         var request = URLRequest(url: url)
-        request.timeoutInterval = 2.0
+        request.timeoutInterval = 3.0
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        session.dataTask(with: request) { [weak self] _, response, _ in
             DispatchQueue.main.async {
                 if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
                     self?.isHealthOk = true
@@ -83,31 +151,34 @@ public final class APIClient: ObservableObject {
     }
     
     // MARK: - 设备静默注册与 JWT 令牌获取
-    public func registerDevice(completion: @escaping (Result<String, Error>) -> Void) {
+    @discardableResult
+    public func registerDevice(completion: @escaping (Result<String, Error>) -> Void) -> URLSessionDataTask? {
         if currentMode == .mock {
             let mockToken = "mock_jwt_token_offline_safe"
-            self.jwtToken = mockToken
-            completion(.success(mockToken))
-            return
+            DispatchQueue.main.async {
+                self.jwtToken = mockToken
+                completion(.success(mockToken))
+            }
+            return nil
         }
         
         guard let url = URL(string: "\(baseURL)/api/v1/auth/device-register") else {
-            completion(.failure(URLError(.badURL)))
-            return
+            DispatchQueue.main.async { completion(.failure(URLError(.badURL))) }
+            return nil
         }
         
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 10.0
+        request.timeoutInterval = 8.0
         
         let body: [String: Any] = [
             "device_id": deviceId,
-            "client_version": "2.0.0"
+            "client_version": "3.0.0"
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let task = session.dataTask(with: request) { [weak self] data, _, error in
             if let error = error {
                 DispatchQueue.main.async { completion(.failure(error)) }
                 return
@@ -141,47 +212,69 @@ public final class APIClient: ObservableObject {
             } catch {
                 DispatchQueue.main.async { completion(.failure(error)) }
             }
-        }.resume()
+        }
+        task.resume()
+        return task
     }
     
-    // MARK: - 取景抽帧场景与构图分析
+    // MARK: - 取景抽帧场景与构图分析 (支持随时取消 + 自动防 401 死循环)
     public func fetchCompositionGuidance(
         pitch: Double,
         roll: Double,
         imageBase64: String = "dGVzdF9iYXNlNjQ=",
+        retryCount: Int = 0,
         completion: @escaping (Result<AnalyzeCompositionData, Error>) -> Void
     ) {
-        // 1. 本地 Mock 模式直接从预置样本读取 (0 延迟，断网防翻车)
+        // 新请求自动取消上一条未完成的构图请求，防止并发塞车
+        taskLock.lock()
+        if retryCount == 0 {
+            compositionRequestGen &+= 1
+            activeCompositionTask?.cancel()
+            activeCompositionTask = nil
+        }
+        let myGen = compositionRequestGen
+        taskLock.unlock()
+        
         if currentMode == .mock {
             if let mockData = loadLocalMockComposition() {
                 DispatchQueue.main.async {
+                    guard self.isCompositionGenValid(myGen) else { return }
                     completion(.success(mockData))
                 }
                 return
             }
         }
         
-        // 2. 检查是否有 JWT 令牌，若无先静默注册
         if jwtToken == nil {
-            registerDevice { [weak self] authResult in
+            let authTask = registerDevice { [weak self] authResult in
+                guard let self = self, self.isCompositionGenValid(myGen) else { return }
                 switch authResult {
                 case .success:
-                    self?.fetchCompositionGuidance(pitch: pitch, roll: roll, imageBase64: imageBase64, completion: completion)
-                case .failure:
-                    // 注册临时失败时无缝启用端侧美学分析兜底，确保 AI 按钮永远有反馈
-                    if let fallback = self?.loadLocalMockComposition() {
-                        DispatchQueue.main.async { completion(.success(fallback)) }
+                    self.fetchCompositionGuidance(pitch: pitch, roll: roll, imageBase64: imageBase64, retryCount: retryCount + 1, completion: completion)
+                case .failure(let err):
+                    if (err as? URLError)?.code == .cancelled {
+                        completion(.failure(err))
+                        return
+                    }
+                    if let fallback = self.loadLocalMockComposition() {
+                        completion(.success(fallback))
                     } else {
-                        completion(.failure(URLError(.cannotConnectToHost)))
+                        completion(.failure(err))
                     }
                 }
             }
+            taskLock.lock()
+            if myGen == compositionRequestGen {
+                activeCompositionTask = authTask
+            } else {
+                authTask?.cancel()
+            }
+            taskLock.unlock()
             return
         }
         
-        // 3. 在线云端请求
         guard let url = URL(string: "\(baseURL)/api/v1/vision/analyze-composition") else {
-            completion(.failure(URLError(.badURL)))
+            DispatchQueue.main.async { completion(.failure(URLError(.badURL))) }
             return
         }
         
@@ -191,113 +284,130 @@ public final class APIClient: ObservableObject {
         if let token = jwtToken {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        request.timeoutInterval = 15.0 // 15.0s 充裕超时，容纳云端冷启动与多模态大模型深度推理
+        request.timeoutInterval = 12.0
         
         let body: [String: Any] = [
-            "client_version": "2.0.0",
+            "client_version": "3.0.0",
             "device_info": [
                 "platform": "ios",
                 "focal_length_mm": 26.0,
                 "sensor_attitude": ["pitch": pitch, "roll": roll]
             ],
-            "image_meta": ["width": 720, "height": 960, "format": "jpeg"],
+            "image_meta": ["width": 640, "height": 854, "format": "jpeg"],
             "image_base64": imageBase64
         ]
-        
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 401 {
-                // 401 令牌失效自动自愈：清空旧令牌重新注册并重发
-                self?.jwtToken = nil
-                self?.registerDevice { authResult in
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            guard self.isCompositionGenValid(myGen) else { return }
+            
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                DispatchQueue.main.async { completion(.failure(urlErr)) }
+                return
+            }
+            
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 401, retryCount < 1 {
+                DispatchQueue.main.async { self.jwtToken = nil }
+                _ = self.registerDevice { authResult in
+                    guard self.isCompositionGenValid(myGen) else { return }
                     if case .success = authResult {
-                        self?.fetchCompositionGuidance(pitch: pitch, roll: roll, imageBase64: imageBase64, completion: completion)
+                        self.fetchCompositionGuidance(pitch: pitch, roll: roll, imageBase64: imageBase64, retryCount: retryCount + 1, completion: completion)
+                    } else if let fallback = self.loadLocalMockComposition() {
+                        completion(.success(fallback))
                     } else {
-                        if let fallback = self?.loadLocalMockComposition() {
-                            DispatchQueue.main.async { completion(.success(fallback)) }
-                        }
+                        completion(.failure(URLError(.userAuthenticationRequired)))
                     }
                 }
                 return
             }
             
             if let error = error {
-                print("[APIClient] 云端大模型连线波动: \(error.localizedDescription)，自动激活摄影美学引擎兜底")
-                if let fallback = self?.loadLocalMockComposition() {
-                    DispatchQueue.main.async { completion(.success(fallback)) }
-                } else {
-                    DispatchQueue.main.async { completion(.failure(error)) }
+                print("[APIClient] 云端构图连线波动: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    guard self.isCompositionGenValid(myGen) else { return }
+                    completion(.failure(error))
                 }
                 return
             }
-            guard let data = data else {
-                if let fallback = self?.loadLocalMockComposition() {
-                    DispatchQueue.main.async { completion(.success(fallback)) }
-                } else {
-                    DispatchQueue.main.async { completion(.failure(URLError(.cannotDecodeContentData))) }
+            
+            guard let data = data,
+                  let envelope = try? JSONDecoder().decode(Envelope<AnalyzeCompositionData>.self, from: data),
+                  let payload = envelope.data else {
+                DispatchQueue.main.async {
+                    guard self.isCompositionGenValid(myGen) else { return }
+                    completion(.failure(URLError(.cannotParseResponse)))
                 }
                 return
             }
-            do {
-                let envelope = try JSONDecoder().decode(Envelope<AnalyzeCompositionData>.self, from: data)
-                if let payload = envelope.data {
-                    DispatchQueue.main.async {
-                        completion(.success(payload))
-                    }
-                } else {
-                    if let fallback = self?.loadLocalMockComposition() {
-                        DispatchQueue.main.async { completion(.success(fallback)) }
-                    } else {
-                        DispatchQueue.main.async { completion(.failure(URLError(.cannotParseResponse))) }
-                    }
-                }
-            } catch {
-                if let fallback = self?.loadLocalMockComposition() {
-                    DispatchQueue.main.async { completion(.success(fallback)) }
-                } else {
-                    DispatchQueue.main.async { completion(.failure(error)) }
-                }
+            
+            DispatchQueue.main.async {
+                guard self.isCompositionGenValid(myGen) else { return }
+                completion(.success(payload))
             }
-        }.resume()
+        }
+        
+        taskLock.lock()
+        if myGen == compositionRequestGen {
+            activeCompositionTask = task
+        } else {
+            taskLock.unlock()
+            return
+        }
+        taskLock.unlock()
+        task.resume()
     }
     
-    // MARK: - 拍后美学调色配方生成
+    // MARK: - 拍后美学调色配方生成 (支持随时取消 + 防 401 死循环)
     public func fetchRetouchRecipe(
         photoId: String = UUID().uuidString,
         photoBase64: String = "dGVzdF9waG90b19iYXNlNjQ=",
+        retryCount: Int = 0,
         completion: @escaping (Result<AnalyzeAndGradeData, Error>) -> Void
     ) {
-        // 1. 本地 Mock 模式直接从预置样本读取
+        taskLock.lock()
+        if retryCount == 0 {
+            retouchRequestGen &+= 1
+            activeRetouchTask?.cancel()
+            activeRetouchTask = nil
+        }
+        let myGen = retouchRequestGen
+        taskLock.unlock()
+        
         if currentMode == .mock {
             if let mockData = loadLocalMockRetouch() {
                 DispatchQueue.main.async {
+                    guard self.isRetouchGenValid(myGen) else { return }
                     completion(.success(mockData))
                 }
                 return
             }
         }
         
-        // 2. 检查是否有 JWT 令牌
         if jwtToken == nil {
-            registerDevice { [weak self] authResult in
+            let authTask = registerDevice { [weak self] authResult in
+                guard let self = self, self.isRetouchGenValid(myGen) else { return }
                 switch authResult {
                 case .success:
-                    self?.fetchRetouchRecipe(photoId: photoId, photoBase64: photoBase64, completion: completion)
-                case .failure:
-                    if let fallback = self?.loadLocalMockRetouch() {
-                        DispatchQueue.main.async { completion(.success(fallback)) }
+                    self.fetchRetouchRecipe(photoId: photoId, photoBase64: photoBase64, retryCount: retryCount + 1, completion: completion)
+                case .failure(let err):
+                    if (err as? URLError)?.code == .cancelled {
+                        completion(.failure(err))
+                    } else if let fallback = self.loadLocalMockRetouch() {
+                        completion(.success(fallback))
                     } else {
-                        completion(.failure(URLError(.cannotConnectToHost)))
+                        completion(.failure(err))
                     }
                 }
             }
+            taskLock.lock()
+            if myGen == retouchRequestGen { activeRetouchTask = authTask } else { authTask?.cancel() }
+            taskLock.unlock()
             return
         }
         
-        // 3. 在线云端请求
         guard let url = URL(string: "\(baseURL)/api/v1/retouch/analyze-and-grade") else {
-            completion(.failure(URLError(.badURL)))
+            DispatchQueue.main.async { completion(.failure(URLError(.badURL))) }
             return
         }
         
@@ -307,173 +417,119 @@ public final class APIClient: ObservableObject {
         if let token = jwtToken {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        request.timeoutInterval = 15.0 // 15.0s 充裕时延
+        request.timeoutInterval = 14.0
         
         let body: [String: Any] = [
-            "client_version": "2.0.0",
+            "client_version": "3.0.0",
             "photo_id": photoId,
-            "image_meta": ["width": 1080, "height": 1440, "format": "jpeg"],
+            "image_meta": ["width": 720, "height": 960, "format": "jpeg"],
             "image_base64": photoBase64
         ]
-        
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 401 {
-                self?.jwtToken = nil
-                self?.registerDevice { authResult in
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self, self.isRetouchGenValid(myGen) else { return }
+            
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                DispatchQueue.main.async { completion(.failure(urlErr)) }
+                return
+            }
+            
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 401, retryCount < 1 {
+                DispatchQueue.main.async { self.jwtToken = nil }
+                _ = self.registerDevice { authResult in
+                    guard self.isRetouchGenValid(myGen) else { return }
                     if case .success = authResult {
-                        self?.fetchRetouchRecipe(photoId: photoId, photoBase64: photoBase64, completion: completion)
-                    } else {
-                        if let fallback = self?.loadLocalMockRetouch() {
-                            DispatchQueue.main.async { completion(.success(fallback)) }
-                        }
+                        self.fetchRetouchRecipe(photoId: photoId, photoBase64: photoBase64, retryCount: retryCount + 1, completion: completion)
+                    } else if let fallback = self.loadLocalMockRetouch() {
+                        completion(.success(fallback))
                     }
                 }
                 return
             }
             
-            if let error = error {
-                if let fallback = self?.loadLocalMockRetouch() {
-                    DispatchQueue.main.async { completion(.success(fallback)) }
-                } else {
-                    DispatchQueue.main.async { completion(.failure(error)) }
+            if let data = data,
+               let envelope = try? JSONDecoder().decode(Envelope<AnalyzeAndGradeData>.self, from: data),
+               let payload = envelope.data {
+                DispatchQueue.main.async {
+                    guard self.isRetouchGenValid(myGen) else { return }
+                    completion(.success(payload))
                 }
                 return
             }
-            guard let data = data else {
-                if let fallback = self?.loadLocalMockRetouch() {
-                    DispatchQueue.main.async { completion(.success(fallback)) }
+            
+            DispatchQueue.main.async {
+                guard self.isRetouchGenValid(myGen) else { return }
+                if let fallback = self.loadLocalMockRetouch() {
+                    completion(.success(fallback))
                 } else {
-                    DispatchQueue.main.async { completion(.failure(URLError(.cannotDecodeContentData))) }
-                }
-                return
-            }
-            do {
-                let envelope = try JSONDecoder().decode(Envelope<AnalyzeAndGradeData>.self, from: data)
-                if let payload = envelope.data {
-                    DispatchQueue.main.async {
-                        completion(.success(payload))
-                    }
-                } else {
-                    if let fallback = self?.loadLocalMockRetouch() {
-                        DispatchQueue.main.async { completion(.success(fallback)) }
-                    } else {
-                        DispatchQueue.main.async { completion(.failure(URLError(.cannotParseResponse))) }
-                    }
-                }
-            } catch {
-                if let fallback = self?.loadLocalMockRetouch() {
-                    DispatchQueue.main.async { completion(.success(fallback)) }
-                } else {
-                    DispatchQueue.main.async { completion(.failure(error)) }
+                    completion(.failure(error ?? URLError(.cannotParseResponse)))
                 }
             }
-        }.resume()
-    }
-    
-    // MARK: - 读取本地预埋 Mock 构图桩
-    private func loadLocalMockComposition() -> AnalyzeCompositionData? {
-        let jsonString = """
-        {
-          "scene_analysis": {
-            "scene_type": "portrait_sunset",
-            "scene_label_zh": "逆光夕阳人像",
-            "confidence": 0.95,
-            "detected_issues": ["headroom_too_large", "horizon_tilted"]
-          },
-          "composition_guidance": {
-            "coach_tip": "建议放低机位并前进两步，突出人物特写",
-            "action_type": "low_angle_and_closer",
-            "recommended_grid": "rule_of_thirds",
-            "suggested_crop_box": {
-              "ymin": 0.15,
-              "xmin": 0.10,
-              "ymax": 0.95,
-              "xmax": 0.90
-            },
-            "target_pitch_adjustment_deg": 5.0,
-            "navigation_vector": {
-              "forward_steps": 2,
-              "horizontal_translation_m": -0.5,
-              "vertical_translation_cm": -15.0
-            }
-          },
-          "filter_recommendation": {
-            "recommended_lut_id": "lut_film_warm_01",
-            "preset_name_zh": "落日余晖胶片",
-            "recommended_intensity": 0.85
-          }
         }
-        """
-        guard let data = jsonString.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(AnalyzeCompositionData.self, from: data)
-    }
-    
-    // MARK: - 读取本地预埋 Mock 调色配方桩
-    private func loadLocalMockRetouch() -> AnalyzeAndGradeData? {
-        let jsonString = """
-        {
-          "aesthetic_diagnosis": {
-            "overall_critique": "原片逆光导致面部轻微暗沉，AI已自动提亮暗部、压制天际高光，并增强暖金调色温。",
-            "target_style": "warm_sunset_film",
-            "style_name_zh": "落日余晖胶片"
-          },
-          "recommended_recipe": {
-            "lut_id": "lut_film_warm_01",
-            "lut_intensity": 0.85,
-            "parameters": {
-              "exposure": 0.25,
-              "contrast": 0.12,
-              "highlights": -0.30,
-              "shadows": 0.35,
-              "temperature": 15.0,
-              "tint": 2.0,
-              "vibrance": 0.20,
-              "saturation": 0.08,
-              "vignette": -0.10,
-              "grain": 0.05
-            }
-          }
+        
+        taskLock.lock()
+        if myGen == retouchRequestGen {
+            activeRetouchTask = task
+        } else {
+            taskLock.unlock()
+            return
         }
-        """
-        guard let data = jsonString.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(AnalyzeAndGradeData.self, from: data)
+        taskLock.unlock()
+        task.resume()
     }
     
-    // MARK: - 视频多关键帧 AI 调色配方生成
+    // MARK: - 视频多关键帧 AI 调色配方生成 (支持随时取消 + 15s 超时 + 401 自愈)
     public func fetchVideoRetouchRecipe(
         videoId: String = UUID().uuidString,
         videoMeta: VideoMeta = VideoMeta(durationSec: 15.0, width: 1920, height: 1080),
         keyframes: [KeyframeItem] = [],
+        retryCount: Int = 0,
         completion: @escaping (Result<VideoRetouchData, Error>) -> Void
     ) {
-        // 1. 本地 Mock 模式直接从预置视频样本读取
+        taskLock.lock()
+        if retryCount == 0 {
+            videoRequestGen &+= 1
+            activeVideoTask?.cancel()
+            activeVideoTask = nil
+        }
+        let myGen = videoRequestGen
+        taskLock.unlock()
+        
         if currentMode == .mock {
             if let mockData = loadLocalMockVideoRetouch() {
                 DispatchQueue.main.async {
+                    guard self.isVideoGenValid(myGen) else { return }
                     completion(.success(mockData))
                 }
                 return
             }
         }
         
-        // 2. 检查是否有 JWT 令牌
         if jwtToken == nil {
-            registerDevice { [weak self] authResult in
+            let authTask = registerDevice { [weak self] authResult in
+                guard let self = self, self.isVideoGenValid(myGen) else { return }
                 switch authResult {
                 case .success:
-                    self?.fetchVideoRetouchRecipe(videoId: videoId, videoMeta: videoMeta, keyframes: keyframes, completion: completion)
+                    self.fetchVideoRetouchRecipe(videoId: videoId, videoMeta: videoMeta, keyframes: keyframes, retryCount: retryCount + 1, completion: completion)
                 case .failure(let err):
-                    completion(.failure(err))
+                    if (err as? URLError)?.code == .cancelled {
+                        completion(.failure(err))
+                    } else if let fallback = self.loadLocalMockVideoRetouch() {
+                        completion(.success(fallback))
+                    } else {
+                        completion(.failure(err))
+                    }
                 }
             }
+            taskLock.lock()
+            if myGen == videoRequestGen { activeVideoTask = authTask } else { authTask?.cancel() }
+            taskLock.unlock()
             return
         }
         
-        // 3. 在线云端请求
         guard let url = URL(string: "\(baseURL)/api/v1/retouch/analyze-video") else {
-            completion(.failure(URLError(.badURL)))
+            DispatchQueue.main.async { completion(.failure(URLError(.badURL))) }
             return
         }
         
@@ -483,9 +539,8 @@ public final class APIClient: ObservableObject {
         if let token = jwtToken {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        request.timeoutInterval = 4.5
+        request.timeoutInterval = 16.0
         
-        // 组装关键帧字典
         let kfList = keyframes.map { kf -> [String: Any] in
             return [
                 "timestamp_sec": kf.timestampSec,
@@ -495,7 +550,7 @@ public final class APIClient: ObservableObject {
         }
         
         let body: [String: Any] = [
-            "client_version": "2.0.0",
+            "client_version": "3.0.0",
             "video_id": videoId,
             "video_meta": [
                 "duration_sec": videoMeta.durationSec,
@@ -510,63 +565,155 @@ public final class APIClient: ObservableObject {
                 ["timestamp_sec": 14.0, "frame_index": 840, "image_base64": "dGVzdF9rZjM="]
             ] : kfList
         ]
-        
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            if let error = error {
-                DispatchQueue.main.async { completion(.failure(error)) }
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self, self.isVideoGenValid(myGen) else { return }
+            
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                DispatchQueue.main.async { completion(.failure(urlErr)) }
                 return
             }
-            guard let data = data else {
-                DispatchQueue.main.async { completion(.failure(URLError(.cannotDecodeContentData))) }
-                return
-            }
-            do {
-                let envelope = try JSONDecoder().decode(Envelope<VideoRetouchData>.self, from: data)
-                if let payload = envelope.data {
-                    DispatchQueue.main.async {
-                        completion(.success(payload))
-                    }
-                } else {
-                    DispatchQueue.main.async {
-                        completion(.failure(URLError(.cannotParseResponse)))
+            
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 401, retryCount < 1 {
+                DispatchQueue.main.async { self.jwtToken = nil }
+                _ = self.registerDevice { authResult in
+                    guard self.isVideoGenValid(myGen) else { return }
+                    if case .success = authResult {
+                        self.fetchVideoRetouchRecipe(videoId: videoId, videoMeta: videoMeta, keyframes: keyframes, retryCount: retryCount + 1, completion: completion)
+                    } else if let fallback = self.loadLocalMockVideoRetouch() {
+                        completion(.success(fallback))
                     }
                 }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
+                return
             }
-        }.resume()
+            
+            if let data = data,
+               let envelope = try? JSONDecoder().decode(Envelope<VideoRetouchData>.self, from: data),
+               let payload = envelope.data {
+                DispatchQueue.main.async {
+                    guard self.isVideoGenValid(myGen) else { return }
+                    completion(.success(payload))
+                }
+                return
+            }
+            
+            DispatchQueue.main.async {
+                guard self.isVideoGenValid(myGen) else { return }
+                if let fallback = self.loadLocalMockVideoRetouch() {
+                    completion(.success(fallback))
+                } else {
+                    completion(.failure(error ?? URLError(.cannotParseResponse)))
+                }
+            }
+        }
+        
+        taskLock.lock()
+        if myGen == videoRequestGen {
+            activeVideoTask = task
+        } else {
+            taskLock.unlock()
+            return
+        }
+        taskLock.unlock()
+        task.resume()
     }
     
-    // MARK: - 读取本地预埋视频调色配方桩
+    // MARK: - 离线 Mock 构图与调色数据桩 (对齐新 FilterCatalog)
+    private func loadLocalMockComposition() -> AnalyzeCompositionData? {
+        let jsonString = """
+        {
+          "scene_analysis": {
+            "scene_type": "portrait_sunset",
+            "scene_label_zh": "逆光暖阳人像",
+            "confidence": 0.94,
+            "detected_issues": ["headroom_too_large"]
+          },
+          "composition_guidance": {
+            "coach_tip": "放低机位并靠近半步，主体落在上三分交点",
+            "action_type": "low_angle_and_closer",
+            "recommended_grid": "rule_of_thirds",
+            "suggested_crop_box": {
+              "ymin": 0.14,
+              "xmin": 0.14,
+              "ymax": 0.86,
+              "xmax": 0.86
+            },
+            "target_pitch_adjustment_deg": 2.0,
+            "navigation_vector": {
+              "forward_steps": 1,
+              "horizontal_translation_m": 0.0,
+              "vertical_translation_cm": -10.0
+            }
+          },
+          "filter_recommendation": {
+            "recommended_lut_id": "lut_fuji_nc",
+            "preset_name_zh": "富士 NC",
+            "recommended_intensity": 0.88
+          }
+        }
+        """
+        guard let data = jsonString.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(AnalyzeCompositionData.self, from: data)
+    }
+    
+    private func loadLocalMockRetouch() -> AnalyzeAndGradeData? {
+        let jsonString = """
+        {
+          "aesthetic_diagnosis": {
+            "overall_critique": "主体光影层次柔和，已自动微压高光、提亮暗部细节，并匹配富士经典负片质感。",
+            "target_style": "fuji_classic_negative",
+            "style_name_zh": "富士 NC"
+          },
+          "recommended_recipe": {
+            "lut_id": "lut_fuji_nc",
+            "lut_intensity": 0.88,
+            "parameters": {
+              "exposure": 0.12,
+              "contrast": 0.12,
+              "highlights": -0.25,
+              "shadows": 0.25,
+              "temperature": 6.0,
+              "tint": 1.0,
+              "vibrance": 0.15,
+              "saturation": 0.02,
+              "vignette": -0.14,
+              "grain": 0.05
+            }
+          }
+        }
+        """
+        guard let data = jsonString.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(AnalyzeAndGradeData.self, from: data)
+    }
+    
     private func loadLocalMockVideoRetouch() -> VideoRetouchData? {
         let jsonString = """
         {
           "aesthetic_diagnosis": {
-            "overall_critique": "视频运镜平稳，多帧光比连贯；AI已自动平抑动态高光跳跃，增强青橙冷暖反差，呈现电影级质感。",
+            "overall_critique": "视频光比过渡平稳，已自动收敛高光、注入蓝调青橙电影氛围并保持肤色自然。",
             "target_style": "cinematic_teal_orange",
-            "style_name_zh": "赛博青橙电影感",
-            "camera_movement_critique": "水平运镜平稳，帧间曝光平滑，具备良好电影叙事感"
+            "style_name_zh": "电影青橙",
+            "camera_movement_critique": "运镜平稳，帧间曝光连续"
           },
           "recommended_recipe": {
             "lut_id": "lut_cyber_teal_orange_03",
-            "lut_intensity": 0.80,
+            "lut_intensity": 0.85,
             "parameters": {
-              "exposure": 0.10,
-              "contrast": 0.18,
-              "highlights": -0.20,
-              "shadows": 0.15,
-              "temperature": -8.0,
+              "exposure": 0.08,
+              "contrast": 0.15,
+              "highlights": -0.22,
+              "shadows": 0.18,
+              "temperature": -6.0,
               "tint": 2.0,
-              "vibrance": 0.16,
-              "saturation": 0.05,
-              "vignette": -0.12,
+              "vibrance": 0.14,
+              "saturation": 0.04,
+              "vignette": -0.14,
               "grain": 0.04
             }
           },
           "scene_continuity": {
-            "consistency_score": 0.92,
+            "consistency_score": 0.93,
             "detected_flickers": false
           }
         }
@@ -575,4 +722,3 @@ public final class APIClient: ObservableObject {
         return try? JSONDecoder().decode(VideoRetouchData.self, from: data)
     }
 }
-

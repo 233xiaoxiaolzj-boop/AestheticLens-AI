@@ -29,7 +29,7 @@ public struct SettingsView: View {
                             .foregroundColor(.secondary)
                         
                         // 统一触发口径：版本号文本连续三击弹出调试中台
-                        Text("Version 2.0.0 (Build 20261005)")
+                        Text("Version 3.0.0 (Build 20261220)")
                             .font(.caption2)
                             .foregroundColor(.secondary.opacity(0.8))
                             .padding(.vertical, 4)
